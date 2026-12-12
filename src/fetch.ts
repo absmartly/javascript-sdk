@@ -22,6 +22,7 @@ function getFetchImplementation() {
 		if ((globalObj as { fetch?: typeof fetch }).fetch) {
 			return (globalObj as { fetch: typeof fetch }).fetch.bind(globalObj);
 		}
+		usesNodeFetchFallback = true;
 		return function (url: string, opts: Record<string, unknown>) {
 			return new Promise((resolve, reject) => {
 				import("node-fetch")
@@ -35,6 +36,9 @@ function getFetchImplementation() {
 
 	return undefined;
 }
+
+// Set when getFetchImplementation() picks the bundled node-fetch because the runtime has no global fetch.
+export let usesNodeFetchFallback = false;
 
 const impl = getFetchImplementation();
 

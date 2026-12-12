@@ -11,6 +11,7 @@ describe.each([
 	["node-fetch fallback", true],
 ])("context fetch compression over plain http (Node, %s)", (_, hideGlobalFetch) => {
 	let SDK;
+	let usesNodeFetchFallback;
 	let server;
 	let baseUrl;
 	const fetches = [];
@@ -53,6 +54,8 @@ describe.each([
 			try {
 				// eslint-disable-next-line @typescript-eslint/no-var-requires
 				SDK = require("../sdk").default;
+				// eslint-disable-next-line @typescript-eslint/no-var-requires
+				usesNodeFetchFallback = require("../fetch").usesNodeFetchFallback;
 			} finally {
 				global.fetch = globalFetch;
 			}
@@ -72,7 +75,7 @@ describe.each([
 				if (served === "gzip") body = zlib.gzipSync(body);
 				if (served !== "identity") res.setHeader("Content-Encoding", served);
 				res.setHeader("Vary", "Accept-Encoding");
-				fetches.push({ accept, served, userAgent: req.headers["user-agent"] });
+				fetches.push({ accept, served });
 				res.end(body);
 			});
 		});
@@ -112,7 +115,8 @@ describe.each([
 
 		expect(context.isFailed()).toBe(false);
 		expect(fetches.map((f) => f.served)).toEqual(["br", "br"]);
-		expect(fetches[0].userAgent).toMatch(hideGlobalFetch ? /^node-fetch\// : /^node$/);
+		// The leg ran on the fetch it names (Node < 18 has no global fetch, so both legs use node-fetch there).
+		expect(usesNodeFetchFallback).toBe(hideGlobalFetch || typeof global.fetch !== "function");
 		for (const { accept } of fetches) {
 			expect(advertised(accept, "br")).toBe(true);
 			expect(advertised(accept, "gzip")).toBe(true);
