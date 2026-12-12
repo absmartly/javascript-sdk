@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.14.2 (unreleased)
+
+### Fixed
+
+- On Node, the context fetch (`GET /context`, on create and on every refresh) now
+  sends `Accept-Encoding: br, gzip` and decodes a br or gzip body, over http as
+  well as https. Before, Node's global fetch advertised br only over https and the
+  `node-fetch` fallback (Node < 18) never did, so a plain-http endpoint or an older
+  Node received gzip, which is larger than br for the same context. On a Node
+  build without Brotli the header is `gzip`. A response without
+  `Content-Encoding` loads as before.
+- Who is affected: Node users (server-side rendering, workers on Node), and in
+  particular those on an http endpoint or on Node < 18. Browsers, web workers and
+  React Native are unchanged: they keep choosing their own `Accept-Encoding`.
+  `auth: false` requests still send no headers. No new dependency: both Node
+  fetches decode br and gzip with the built-in `zlib`.
+
 ## 1.14.1
 
 1.14.0 was tagged but never published to npm, so 1.14.1 is the first npm release

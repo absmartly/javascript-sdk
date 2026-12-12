@@ -203,6 +203,7 @@ describe("Client", () => {
 					"X-Environment": "test",
 					"X-Application": "test_app",
 					"X-Application-Version": 1000000,
+					"Accept-Encoding": "br, gzip",
 				},
 				keepalive: true,
 				signal: expect.any(Object),
@@ -211,6 +212,50 @@ describe("Client", () => {
 			expect(response).toEqual(defaultMockResponse);
 
 			done();
+		});
+	});
+
+	describe("context fetch Accept-Encoding", () => {
+		const contextHeaders = () => fetch.mock.calls[0][1].headers;
+
+		afterEach(() => {
+			delete global.window;
+		});
+
+		it("lists br and gzip on the Node context GET", async () => {
+			fetch.mockResolvedValueOnce(responseMock(200, "OK", defaultMockResponse));
+			await new Client(clientOptions).getContext();
+			expect(contextHeaders()["Accept-Encoding"]).toBe("br, gzip");
+		});
+
+		it("lists only gzip when the Node runtime has no brotli", async () => {
+			const brotli = Object.getOwnPropertyDescriptor(process.versions, "brotli");
+			Object.defineProperty(process.versions, "brotli", { value: undefined, configurable: true });
+			try {
+				fetch.mockResolvedValueOnce(responseMock(200, "OK", defaultMockResponse));
+				await new Client(clientOptions).getContext();
+				expect(contextHeaders()["Accept-Encoding"]).toBe("gzip");
+			} finally {
+				Object.defineProperty(process.versions, "brotli", brotli);
+			}
+		});
+
+		it("leaves Accept-Encoding to the browser", async () => {
+			global.window = { document: {} };
+			fetch.mockResolvedValueOnce(responseMock(200, "OK", defaultMockResponse));
+			await new Client(clientOptions).getContext();
+			expect(contextHeaders()).not.toHaveProperty("Accept-Encoding");
+			expect(contextHeaders()["X-API-Key"]).toBe(apiKey);
+		});
+
+		it("is not sent on the publish PUT or on other GETs", async () => {
+			fetch.mockResolvedValue(responseMock(200, "OK", defaultMockResponse));
+			const client = new Client(clientOptions);
+			await client.publish({ units: [], hashed: true });
+			await client.get({ path: "/other" });
+			for (const [, opts] of fetch.mock.calls) {
+				expect(opts.headers).not.toHaveProperty("Accept-Encoding");
+			}
 		});
 	});
 
@@ -907,6 +952,7 @@ describe("Client", () => {
 						"X-Environment": "test",
 						"X-Application": "test_app",
 						"X-Application-Version": 1000000,
+						"Accept-Encoding": "br, gzip",
 					},
 					keepalive: true,
 					signal: expect.any(Object),
@@ -964,6 +1010,7 @@ describe("Client", () => {
 						"X-Environment": "test",
 						"X-Application": "test_app",
 						"X-Application-Version": 1000000,
+						"Accept-Encoding": "br, gzip",
 					},
 					body: undefined,
 					keepalive: true,

@@ -7,7 +7,7 @@ import { AbortError, RetryError, TimeoutError } from "./errors";
 import { AbortSignal as ABsmartlyAbortSignal } from "./abort-controller-shim";
 import { ContextOptions, ContextParams } from "./context";
 import { PublishParams } from "./publisher";
-import { toWellFormedString } from "./utils";
+import { isLongLivedApp, isWorker, toWellFormedString } from "./utils";
 
 export type FetchResponse = {
 	status: number;
@@ -50,6 +50,17 @@ export type ClientOptions = {
 function applicationVersionHeader(version: number | string): number | string {
 	const candidate = typeof version === "number" ? version : typeof version === "string" ? version.trim() : "";
 	return /^[0-9]{1,18}$/.test(String(candidate)) ? candidate : 0;
+}
+
+// The Accept-Encoding of the context GET (create and refresh). Only on Node: its global fetch (undici)
+// advertises br over https alone and the node-fetch fallback never does, so the SDK lists br itself, but
+// only when the runtime's zlib can decode it (process.versions.brotli); both fetches decode br and gzip.
+// Browsers, workers and React Native set Accept-Encoding themselves, so undefined leaves it to them.
+function contextAcceptEncoding(): string | undefined {
+	if (isLongLivedApp() || isWorker() || typeof process === "undefined" || !process.versions?.node) {
+		return undefined;
+	}
+	return process.versions.brotli ? "br, gzip" : "gzip";
 }
 
 /** @deprecated Identical to ClientOptions, which now accepts a string application version. */
@@ -180,6 +191,8 @@ export default class Client {
 		}
 
 		const controller = new AbortController();
+		const acceptEncoding =
+			options.method === "GET" && options.path === "/context" ? contextAcceptEncoding() : undefined;
 
 		const tryOnce = () => {
 			const opts: Record<string, unknown> = {
@@ -198,6 +211,11 @@ export default class Client {
 					"X-Application": this._opts.application.name,
 					"X-Application-Version": applicationVersionHeader(this._opts.application.version),
 				};
+
+				// Only with the SDK headers: auth: false still sends no headers object, as 1.13.4 did.
+				if (acceptEncoding !== undefined) {
+					(opts.headers as Record<string, unknown>)["Accept-Encoding"] = acceptEncoding;
+				}
 			}
 
 			return fetch(url, opts).then((response: FetchResponse) => {
