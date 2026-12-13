@@ -142,3 +142,74 @@ describe("fetch implementation resolver", () => {
 		expect(typeof fetchImpl).toBe("function");
 	});
 });
+
+describe("fetch implementation resolver: decodesBrotli", () => {
+	const originalFetch = global.fetch;
+
+	// Loads a fresh ../fetch with the given globals and process.versions overrides (undefined removes a key).
+	const load = ({ fetch: globalFetch = originalFetch, versions = {}, globals = {} } = {}) => {
+		const saved = Object.keys(versions).map((key) => [key, Object.getOwnPropertyDescriptor(process.versions, key)]);
+		for (const [key, value] of Object.entries(versions)) {
+			Object.defineProperty(process.versions, key, { value, configurable: true, enumerable: true });
+		}
+		Object.assign(global, globals);
+		if (globalFetch === undefined) delete global.fetch;
+		else global.fetch = globalFetch;
+		try {
+			let decodesBrotli;
+			jest.isolateModules(() => {
+				// eslint-disable-next-line @typescript-eslint/no-var-requires
+				decodesBrotli = require("../fetch").decodesBrotli;
+			});
+			return decodesBrotli;
+		} finally {
+			global.fetch = originalFetch;
+			for (const key of Object.keys(globals)) delete global[key];
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(process.versions, key, descriptor);
+				else delete process.versions[key];
+			}
+		}
+	};
+
+	// node-fetch 2.3.0 keeps a caller's Accept-Encoding but cannot decode br.
+	function nodeFetchLike() {
+		return Promise.resolve();
+	}
+	nodeFetchLike.isRedirect = () => false;
+
+	it("is true for Node's own fetch", () => {
+		expect(load()).toBe(true);
+	});
+
+	it("is true for the bundled node-fetch when Node has no global fetch", () => {
+		expect(load({ fetch: undefined })).toBe(true);
+	});
+
+	it("is false for a global fetch the application installed, on any Node", () => {
+		expect(load({ fetch: nodeFetchLike })).toBe(false);
+		expect(load({ fetch: (url, opts) => originalFetch(url, opts) })).toBe(false);
+	});
+
+	it("is false on a Node without Brotli, with either fetch", () => {
+		expect(load({ versions: { brotli: undefined } })).toBe(false);
+		expect(load({ fetch: undefined, versions: { brotli: undefined } })).toBe(false);
+	});
+
+	it("is false outside Node (Bun, Deno, other runtimes)", () => {
+		function nativeFetch() {
+			return Promise.resolve();
+		}
+		expect(load({ fetch: nativeFetch, versions: { bun: "1.4.0" } })).toBe(false);
+		expect(load({ fetch: undefined, versions: { node: undefined } })).toBe(false);
+	});
+
+	it("is false in a browser and in a web worker", () => {
+		expect(load({ globals: { window: { document: {}, fetch: originalFetch } } })).toBe(false);
+		expect(
+			load({
+				globals: { self: Object.assign(new (class DedicatedWorkerGlobalScope {})(), { fetch: originalFetch }) },
+			})
+		).toBe(false);
+	});
+});

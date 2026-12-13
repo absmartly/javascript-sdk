@@ -11,7 +11,7 @@ describe.each([
 	["node-fetch fallback", true],
 ])("context fetch compression over plain http (Node, %s)", (_, hideGlobalFetch) => {
 	let SDK;
-	let usesNodeFetchFallback;
+	let decodesBrotli;
 	let server;
 	let baseUrl;
 	const fetches = [];
@@ -55,7 +55,7 @@ describe.each([
 				// eslint-disable-next-line @typescript-eslint/no-var-requires
 				SDK = require("../sdk").default;
 				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				usesNodeFetchFallback = require("../fetch").usesNodeFetchFallback;
+				decodesBrotli = require("../fetch").decodesBrotli;
 			} finally {
 				global.fetch = globalFetch;
 			}
@@ -115,8 +115,7 @@ describe.each([
 
 		expect(context.isFailed()).toBe(false);
 		expect(fetches.map((f) => f.served)).toEqual(["br", "br"]);
-		// The leg ran on the fetch it names (Node < 18 has no global fetch, so both legs use node-fetch there).
-		expect(usesNodeFetchFallback).toBe(hideGlobalFetch || typeof global.fetch !== "function");
+		expect(decodesBrotli).toBe(true);
 		for (const { accept } of fetches) {
 			expect(advertised(accept, "br")).toBe(true);
 			expect(advertised(accept, "gzip")).toBe(true);

@@ -11,13 +11,13 @@
   an older Node received gzip, which is larger than br for the same context. A
   response without `Content-Encoding` loads as before.
 - Who is affected: Node users (server-side rendering, Node workers) on an http
-  endpoint or on Node < 18. The header is set only when the request goes through
-  a fetch known to decode br: Node's own fetch (Node >= 18) or the bundled
-  `node-fetch`. A global fetch your application installed on Node < 18, a Node
-  build without Brotli, Bun, Deno, browsers, web workers and React Native keep
-  choosing their own `Accept-Encoding`. `auth: false` requests still send no
-  headers. No new dependency: both fetches decode br and gzip with Node's
-  built-in `zlib`.
+  endpoint or on Node < 18. The header is set only when the SDK uses a fetch
+  known to decode br: Node's own fetch (Node >= 18) or the bundled `node-fetch`
+  (Node < 18). A global fetch your application installed or wrapped (on any
+  Node), a Node build without Brotli, Bun, Deno, browsers, web workers and React
+  Native keep choosing their own `Accept-Encoding`. `auth: false` requests still
+  send no headers. No new dependency: both fetches decode br and gzip with
+  Node's built-in `zlib`.
 
 ## 1.14.1
 

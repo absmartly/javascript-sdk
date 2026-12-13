@@ -1,4 +1,4 @@
-import fetch, { usesNodeFetchFallback } from "./fetch"; // eslint-disable-line no-shadow
+import fetch, { decodesBrotli } from "./fetch"; // eslint-disable-line no-shadow
 // eslint-disable-next-line no-shadow
 import { AbortController } from "./abort";
 // eslint-disable-next-line no-shadow
@@ -7,7 +7,7 @@ import { AbortError, RetryError, TimeoutError } from "./errors";
 import { AbortSignal as ABsmartlyAbortSignal } from "./abort-controller-shim";
 import { ContextOptions, ContextParams } from "./context";
 import { PublishParams } from "./publisher";
-import { isLongLivedApp, isWorker, toWellFormedString } from "./utils";
+import { toWellFormedString } from "./utils";
 
 export type FetchResponse = {
 	status: number;
@@ -50,24 +50,6 @@ export type ClientOptions = {
 function applicationVersionHeader(version: number | string): number | string {
 	const candidate = typeof version === "number" ? version : typeof version === "string" ? version.trim() : "";
 	return /^[0-9]{1,18}$/.test(String(candidate)) ? candidate : 0;
-}
-
-// The Accept-Encoding of the context GET (create and refresh), or undefined to leave it to the runtime.
-// Only on Node with Brotli, and only with a fetch known to decode br and gzip: Node's own fetch (undici,
-// Node >= 18), which advertises br over https alone, or the bundled node-fetch fallback, which never does.
-// A global fetch installed by the application on an older Node may not decode br, so it keeps its own
-// header. Browsers, workers, React Native, Bun and Deno set Accept-Encoding themselves.
-function contextAcceptEncoding(): string | undefined {
-	if (isLongLivedApp() || isWorker() || typeof process === "undefined" || !process.versions?.node) {
-		return undefined;
-	}
-	if (process.versions.bun || (typeof globalThis !== "undefined" && "Deno" in globalThis)) {
-		return undefined;
-	}
-	if (!process.versions.brotli) {
-		return undefined;
-	}
-	return usesNodeFetchFallback || parseInt(process.versions.node, 10) >= 18 ? "br, gzip" : undefined;
 }
 
 /** @deprecated Identical to ClientOptions, which now accepts a string application version. */
@@ -198,8 +180,10 @@ export default class Client {
 		}
 
 		const controller = new AbortController();
+		// The context GET (create and refresh) asks for br over http too, which Node's own fetch advertises only
+		// over https; only with a fetch known to decode it (see decodesBrotli), otherwise the runtime chooses.
 		const acceptEncoding =
-			options.method === "GET" && options.path === "/context" ? contextAcceptEncoding() : undefined;
+			decodesBrotli && options.method === "GET" && options.path === "/context" ? "br, gzip" : undefined;
 
 		const tryOnce = () => {
 			const opts: Record<string, unknown> = {

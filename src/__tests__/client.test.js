@@ -11,6 +11,8 @@ describe("Client", () => {
 	beforeEach(() => {
 		jest.useFakeTimers("legacy");
 		jest.spyOn(global, "setTimeout");
+		// The fetch the SDK picked decodes br (Node's own fetch or the bundled node-fetch), whatever the host Node.
+		jest.requireMock("../fetch").decodesBrotli = true;
 	});
 
 	afterEach(() => {
@@ -217,77 +219,34 @@ describe("Client", () => {
 
 	describe("context fetch Accept-Encoding", () => {
 		const fetchModule = jest.requireMock("../fetch");
-		const contextAcceptEncoding = async () => {
+		const contextHeaders = async () => {
 			fetch.mockResolvedValueOnce(responseMock(200, "OK", defaultMockResponse));
 			await new Client(clientOptions).getContext();
 			return fetch.mock.calls[fetch.mock.calls.length - 1][1].headers;
 		};
-		// Runs fn with process.versions[key] replaced (undefined removes it), then restores it.
-		const withVersion = async (key, value, fn) => {
-			const original = Object.getOwnPropertyDescriptor(process.versions, key);
-			Object.defineProperty(process.versions, key, { value, configurable: true, enumerable: true });
-			try {
-				return await fn();
-			} finally {
-				if (original) Object.defineProperty(process.versions, key, original);
-				else delete process.versions[key];
-			}
-		};
 
-		afterEach(() => {
-			delete global.window;
-			delete global.self;
-			delete global.Deno;
-			fetchModule.usesNodeFetchFallback = false;
+		it("lists br and gzip on the context GET when the fetch decodes br", async () => {
+			expect((await contextHeaders())["Accept-Encoding"]).toBe("br, gzip");
 		});
 
-		it("lists br and gzip on the context GET with Node's own fetch", async () => {
-			expect((await contextAcceptEncoding())["Accept-Encoding"]).toBe("br, gzip");
-		});
-
-		it("lists br and gzip with the bundled node-fetch fallback on Node < 18", async () => {
-			fetchModule.usesNodeFetchFallback = true;
-			await withVersion("node", "16.20.2", async () => {
-				expect((await contextAcceptEncoding())["Accept-Encoding"]).toBe("br, gzip");
-			});
-		});
-
-		it("leaves Accept-Encoding to an application's global fetch on Node < 18", async () => {
-			await withVersion("node", "16.20.2", async () => {
-				expect(await contextAcceptEncoding()).not.toHaveProperty("Accept-Encoding");
-			});
-		});
-
-		it("leaves Accept-Encoding to the runtime when it has no brotli", async () => {
-			await withVersion("brotli", undefined, async () => {
-				expect(await contextAcceptEncoding()).not.toHaveProperty("Accept-Encoding");
-			});
-		});
-
-		it("leaves Accept-Encoding to Bun and Deno", async () => {
-			await withVersion("bun", "1.4.0", async () => {
-				expect(await contextAcceptEncoding()).not.toHaveProperty("Accept-Encoding");
-			});
-			global.Deno = {};
-			expect(await contextAcceptEncoding()).not.toHaveProperty("Accept-Encoding");
-		});
-
-		it("leaves Accept-Encoding to a runtime that is not Node", async () => {
-			await withVersion("node", undefined, async () => {
-				expect(await contextAcceptEncoding()).not.toHaveProperty("Accept-Encoding");
-			});
-		});
-
-		it("leaves Accept-Encoding to the browser", async () => {
-			global.window = { document: {} };
-			const headers = await contextAcceptEncoding();
+		it("leaves Accept-Encoding to any other fetch", async () => {
+			fetchModule.decodesBrotli = false;
+			const headers = await contextHeaders();
 			expect(headers).not.toHaveProperty("Accept-Encoding");
 			expect(headers["X-API-Key"]).toBe(apiKey);
 		});
 
-		it("leaves Accept-Encoding to a web worker", async () => {
-			global.self = new (class DedicatedWorkerGlobalScope {})();
-			expect(await contextAcceptEncoding()).not.toHaveProperty("Accept-Encoding");
+		it("keeps Accept-Encoding on every retry of the context GET", async () => {
+			fetch
+				.mockRejectedValueOnce(new Error("error 1"))
+				.mockResolvedValueOnce(responseMock(200, "OK", defaultMockResponse));
+			const done = new Client(clientOptions).getContext();
+			await advanceFakeTimers();
+			await done;
+			expect(fetch).toHaveBeenCalledTimes(2);
+			for (const [, opts] of fetch.mock.calls) {
+				expect(opts.headers["Accept-Encoding"]).toBe("br, gzip");
+			}
 		});
 
 		it("is not sent on the publish PUT or on other GETs", async () => {
