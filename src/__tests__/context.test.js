@@ -6921,10 +6921,12 @@ describe("Context", () => {
 				context.attribute("user", user);
 				// The feedback recurses past the stack, and the SDK logs the caught RangeError there. A real
 				// console would format it with almost no stack left, which aborts the process on Node 22.23.
+				// Compared by name, not instanceof: on node:24-alpine some of those RangeErrors come from
+				// another realm (e.g. thrown inside Jest's own code) and are not instances of this one's.
 				const consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
 				try {
 					expect(context.variableValue("button.color", "D")).toBe("WINNER_AFTER_HOLDOUT");
-					expect(consoleError.mock.calls.every(([e]) => e instanceof RangeError)).toBe(true);
+					expect(consoleError.mock.calls.every(([e]) => e?.name === "RangeError")).toBe(true);
 				} finally {
 					consoleError.mockRestore();
 				}
