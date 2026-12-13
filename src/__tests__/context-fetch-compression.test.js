@@ -12,6 +12,14 @@ jest.isolateModules(() => {
 	hostFetchDecodesBrotli = typeof global.fetch === "function" && require("../fetch").decodesBrotli;
 });
 
+// Anchors that skip to the Node versions whose own fetch reads any label case, so the lane cannot skip itself
+// on them if the SDK ever stops recognising Node's fetch.
+it("asks the host's own fetch for br on Node 18.17+, 20.1+ and 21+", () => {
+	const [major, minor] = process.versions.node.split(".").map(Number);
+	const capable = major >= 21 || (major === 20 && minor >= 1) || (major === 18 && minor >= 17);
+	expect(hostFetchDecodesBrotli).toBe(typeof global.fetch === "function" && capable);
+});
+
 describe.each([
 	["global fetch", false, hostFetchDecodesBrotli ? describe : describe.skip],
 	["node-fetch fallback", true, describe],
