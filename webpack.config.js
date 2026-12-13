@@ -14,6 +14,12 @@ module.exports = function () {
 
 		target: "browserslist",
 
+		// fetch.ts decodes mixed-case content-codings with zlib only on the Node node-fetch fallback, which a
+		// browser never takes (it has window.fetch or the XHR shim), so the bundle leaves zlib out.
+		resolve: {
+			fallback: { zlib: false },
+		},
+
 		output: {
 			library: "absmartly",
 			libraryTarget: "umd",

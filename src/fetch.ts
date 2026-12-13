@@ -21,16 +21,19 @@ function getFetchImplementation() {
 	if (globalObj !== undefined) {
 		const globalFetch = (globalObj as { fetch?: typeof fetch }).fetch;
 		if (globalFetch) {
-			decodesBrotli = hasNodeBrotli() && isNodeBuiltinFetch(globalFetch);
+			decodesBrotli = hasNodeBrotli() && isNodeBuiltinFetch(globalFetch) && builtinFetchIgnoresCodingCase();
 			return globalFetch.bind(globalObj);
 		}
 		decodesBrotli = hasNodeBrotli();
 		return function (url: string, opts: Record<string, unknown>) {
 			return new Promise((resolve, reject) => {
 				import("node-fetch")
-					.then((fetchNode) => {
-						fetchNode.default(url.replace(/^\/\//g, "https://"), opts).then(resolve).catch(reject);
-					})
+					.then((fetchNode) =>
+						fetchNode
+							.default(url.replace(/^\/\//g, "https://"), opts)
+							.then((response) => decodeIgnoringCodingCase(fetchNode, response))
+					)
+					.then(resolve)
 					.catch(reject);
 			});
 		};
@@ -57,6 +60,68 @@ function isNodeBuiltinFetch(f: (...args: never[]) => unknown) {
 	if (f.name !== "fetch") return false;
 	const source = Function.prototype.toString.call(f);
 	return /\blazyUndici\(\)\.fetch\(/.test(source) || source.indexOf("'internal/deps/undici/undici'") !== -1;
+}
+
+// Node's own fetch matches content-codings case-insensitively (RFC 9110) from the undici it bundles in Node 18.17,
+// 20.1 and 21 (undici 5.22). Older ones leave a `Br` or `GZIP` body encoded, so the SDK does not ask them for br.
+function builtinFetchIgnoresCodingCase() {
+	const [major, minor] = String(process.versions.node)
+		.split(".")
+		.map((part) => parseInt(part, 10));
+	return major >= 21 || (major === 20 && minor >= 1) || (major === 18 && minor >= 17);
+}
+
+type NodeFetchModule = typeof import("node-fetch");
+type NodeFetchResponse = Awaited<ReturnType<NodeFetchModule["default"]>>;
+
+// node-fetch 2 decodes only the exact lowercase labels (`br`, `gzip`, `x-gzip`, `deflate`, `x-deflate`) and passes
+// any other spelling (`Br`, `GZIP`) through still encoded. Content-codings are case-insensitive (RFC 9110), so such
+// a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw.
+function decodeIgnoringCodingCase(fetchNode: NodeFetchModule, response: NodeFetchResponse) {
+	const label = response.headers.get("content-encoding");
+	const coding = String(label ?? "")
+		.trim()
+		.toLowerCase();
+	const decodedByNodeFetch = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
+	if (
+		label === coding ||
+		decodedByNodeFetch.indexOf(coding) === -1 ||
+		response.status === 204 ||
+		response.status === 304
+	) {
+		return response;
+	}
+	return import("zlib").then((zlib) =>
+		response.buffer().then(
+			(encoded) =>
+				new Promise<NodeFetchResponse>((resolve, reject) => {
+					const done = (error: Error | null, decoded: Buffer) => {
+						if (error) {
+							reject(error);
+							return;
+						}
+						resolve(
+							new fetchNode.Response(decoded, {
+								url: response.url,
+								status: response.status,
+								statusText: response.statusText,
+								headers: response.headers,
+							})
+						);
+					};
+					const lenient = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
+					if (coding === "br") {
+						zlib.brotliDecompress(encoded, done);
+					} else if (coding === "gzip" || coding === "x-gzip") {
+						zlib.gunzip(encoded, lenient, done);
+					} else if ((encoded[0] & 0x0f) === 0x08) {
+						zlib.inflate(encoded, done);
+					} else {
+						zlib.inflateRaw(encoded, done);
+					}
+				})
+		)
+	);
 }
 
 const impl = getFetchImplementation();

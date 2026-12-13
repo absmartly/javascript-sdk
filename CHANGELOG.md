@@ -12,8 +12,12 @@
   response without `Content-Encoding` loads as before.
 - Who is affected: Node users (server-side rendering, Node workers) on an http
   endpoint or on Node < 18. The header is set only when the SDK uses a fetch
-  known to decode br: Node's own fetch (Node >= 18) or the bundled `node-fetch`
-  (Node < 18). A global fetch your application installed or wrapped (on any
+  known to decode br: Node's own fetch on Node 18.17+, 20.1+ or 21+, or the
+  bundled `node-fetch` (Node < 18). Content-coding names are case-insensitive
+  (RFC 9110), so a body a proxy labels `Br` or `GZIP` must load too: those Node
+  fetches do that, the SDK now decodes it on the bundled `node-fetch` (which
+  only knew lowercase labels), and Node 18.0 to 18.16 and 19 to 20.0 keep their
+  own `Accept-Encoding`, as their fetch does not. A global fetch your application installed or wrapped (on any
   Node), a Node build without Brotli, Bun, Deno, browsers, web workers and React
   Native keep choosing their own `Accept-Encoding`. `auth: false` requests still
   send no headers. No new dependency: both fetches decode br and gzip with

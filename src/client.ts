@@ -203,7 +203,6 @@ export default class Client {
 					"X-Application-Version": applicationVersionHeader(this._opts.application.version),
 				};
 
-				// Only with the SDK headers: auth: false still sends no headers object, as 1.13.4 did.
 				if (acceptEncoding !== undefined) {
 					(opts.headers as Record<string, unknown>)["Accept-Encoding"] = acceptEncoding;
 				}

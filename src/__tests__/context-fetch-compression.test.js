@@ -4,14 +4,17 @@ import zlib from "zlib";
 // Hermetic: a real local HTTP server (plain http, like the cross-SDK context
 // server) that negotiates the GET /context body encoding from the SDK's own
 // Accept-Encoding, preferring br > gzip > identity, and records what it served.
-// Run once with Node's global fetch (undici) and once with the node-fetch fallback the SDK
-// uses when the runtime has no global fetch (Node < 18).
 describe.each([
 	["global fetch", false],
 	["node-fetch fallback", true],
 ])("context fetch compression over plain http (Node, %s)", (_, hideGlobalFetch) => {
 	let SDK;
 	let decodesBrotli;
+	let globalFetch;
+	// Installed after the SDK loaded without a global fetch: the fallback must never call it.
+	const sentinelFetch = jest.fn(() => Promise.reject(new Error("the node-fetch fallback used the global fetch")));
+	// Spells the Content-Encoding label the server sends (the coding itself is unchanged).
+	let label = (coding) => coding;
 	let server;
 	let baseUrl;
 	const fetches = [];
@@ -48,18 +51,15 @@ describe.each([
 			);
 
 	beforeAll((done) => {
-		const globalFetch = global.fetch;
+		globalFetch = global.fetch;
+		if (hideGlobalFetch) delete global.fetch;
 		jest.isolateModules(() => {
-			if (hideGlobalFetch) delete global.fetch;
-			try {
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				SDK = require("../sdk").default;
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				decodesBrotli = require("../fetch").decodesBrotli;
-			} finally {
-				global.fetch = globalFetch;
-			}
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			SDK = require("../sdk").default;
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			decodesBrotli = require("../fetch").decodesBrotli;
 		});
+		if (hideGlobalFetch) global.fetch = sentinelFetch;
 		server = http.createServer((req, res) => {
 			req.resume();
 			req.on("end", () => {
@@ -73,9 +73,9 @@ describe.each([
 				let body = Buffer.from(JSON.stringify(contextResponse));
 				if (served === "br") body = zlib.brotliCompressSync(body);
 				if (served === "gzip") body = zlib.gzipSync(body);
-				if (served !== "identity") res.setHeader("Content-Encoding", served);
+				if (served !== "identity") res.setHeader("Content-Encoding", label(served));
 				res.setHeader("Vary", "Accept-Encoding");
-				fetches.push({ accept, served });
+				fetches.push({ accept, served, userAgent: req.headers["user-agent"] });
 				res.end(body);
 			});
 		});
@@ -87,14 +87,23 @@ describe.each([
 
 	beforeEach(() => {
 		fetches.length = 0;
+		label = (coding) => coding;
+	});
+
+	afterEach(() => {
+		// Every request went through the fetch this lane names: node-fetch identifies itself, undici does not.
+		for (const { userAgent } of fetches) {
+			expect(String(userAgent).startsWith("node-fetch/")).toBe(hideGlobalFetch);
+		}
+		expect(sentinelFetch).not.toHaveBeenCalled();
 	});
 
 	afterAll((done) => {
+		global.fetch = globalFetch;
 		server.close(done);
 		server.closeIdleConnections?.();
 	});
 
-	// requestOptions, when given, is passed to both the create and the refresh fetch.
 	const createAndRefresh = async (requestOptions) => {
 		const sdk = new SDK({ endpoint: baseUrl, apiKey: "k", application: "website", environment: "test" });
 		contextResponse = { experiments: [experiment(0)] };
@@ -135,6 +144,23 @@ describe.each([
 
 		expect(context.isFailed()).toBe(false);
 		expect(fetches.map((f) => f.served)).toEqual(["br", "br"]);
+		expect(created).toBe(1);
+		expect(refreshed).toBe(2);
+	});
+
+	// Content-codings are case-insensitive (RFC 9110): a proxy may relabel `br` as `Br` or `gzip` as `GZIP`.
+	it.each([
+		["br", "Br"],
+		["br", "BR"],
+		["gzip", "GZIP"],
+		["gzip", "Gzip"],
+	])("decodes a %s body labelled %s on create and refresh", async (coding, spelled) => {
+		allowed = [coding, "identity"];
+		label = () => spelled;
+		const { context, created, refreshed } = await createAndRefresh();
+
+		expect(context.isFailed()).toBe(false);
+		expect(fetches.map((f) => f.served)).toEqual([coding, coding]);
 		expect(created).toBe(1);
 		expect(refreshed).toBe(2);
 	});

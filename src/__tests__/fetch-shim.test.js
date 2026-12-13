@@ -146,9 +146,6 @@ describe("fetch implementation resolver", () => {
 describe("fetch implementation resolver: decodesBrotli", () => {
 	const originalFetch = global.fetch;
 
-	// Loads a fresh ../fetch with the given globals and process.versions overrides. An explicit
-	// `fetch: undefined` removes the global fetch (so ../fetch picks the node-fetch fallback); an omitted
-	// `fetch` keeps Node's own.
 	const load = (opts = {}) => {
 		const { versions = {}, globals = {} } = opts;
 		const globalFetch = "fetch" in opts ? opts.fetch : originalFetch;
@@ -195,8 +192,25 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 		" const undiciModule = require('internal/deps/undici/undici'); return undiciModule.fetch(input, init); ";
 
 	it("is true for the Node 18 to 21 and the Node 20+ shapes of Node's own fetch", () => {
-		expect(load({ fetch: fetchShaped("fetch", node18Body) })).toBe(true);
-		expect(load({ fetch: fetchShaped("fetch", node20Body) })).toBe(true);
+		expect(load({ fetch: fetchShaped("fetch", node18Body), versions: { node: "18.20.8" } })).toBe(true);
+		expect(load({ fetch: fetchShaped("fetch", node20Body), versions: { node: "20.19.5" } })).toBe(true);
+	});
+
+	// Node's own fetch decodes `Br` or `GZIP` only from Node 18.17, 20.1 and 21 (undici 5.22).
+	it.each([
+		["18.16.1", false],
+		["18.17.0", true],
+		["19.9.0", false],
+		["20.0.0", false],
+		["20.1.0", true],
+		["21.0.0", true],
+		["24.11.1", true],
+	])("on Node %s is %s for Node's own fetch", (node, expected) => {
+		expect(load({ fetch: fetchShaped("fetch", node18Body), versions: { node } })).toBe(expected);
+	});
+
+	it("is true for the bundled node-fetch on a Node whose own fetch is too old", () => {
+		expect(load({ fetch: undefined, versions: { node: "18.16.1" } })).toBe(true);
 	});
 
 	it("is false for those shapes under another name", () => {
@@ -213,7 +227,6 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	it("is false for a global fetch the application installed, on any Node", () => {
 		expect(load({ fetch: nodeFetchLike })).toBe(false);
 		expect(load({ fetch: (url, opts) => originalFetch(url, opts) })).toBe(false);
-		// Named after undici, or named fetch and mentioning it, but not Node's own fetch.
 		function undiciFetch(url, opts) {
 			return originalFetch(url, opts);
 		}
