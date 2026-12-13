@@ -179,10 +179,6 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	}
 	nodeFetchLike.isRedirect = () => false;
 
-	it("is true for Node's own fetch", () => {
-		expect(load()).toBe(true);
-	});
-
 	// The two shapes of Node's own fetch, rebuilt from their source text so the test does not depend on the
 	// host Node: Node 18 to 21 delegate to lazyUndici(), Node 20+ require Node's internal undici.
 	const fetchShaped = (fnName, body) =>
@@ -190,6 +186,10 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	const node18Body = " return lazyUndici().fetch(input, init); ";
 	const node20Body =
 		" const undiciModule = require('internal/deps/undici/undici'); return undiciModule.fetch(input, init); ";
+
+	it("is true for Node's own fetch", () => {
+		expect(load({ fetch: fetchShaped("fetch", node20Body), versions: { node: "24.11.1" } })).toBe(true);
+	});
 
 	it("is true for the Node 18 to 21 and the Node 20+ shapes of Node's own fetch", () => {
 		expect(load({ fetch: fetchShaped("fetch", node18Body), versions: { node: "18.20.8" } })).toBe(true);
