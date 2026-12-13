@@ -253,7 +253,29 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 		}
 	});
 
-	it("is false for the node-fetch fallback when zlib cannot be loaded (a bundled Node server on Node < 20.16)", () => {
+	it("loads no zlib where neither process.getBuiltinModule nor a CommonJS require exists", () => {
+		let nodeZlib;
+		jest.isolateModules(() => {
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			nodeZlib = require("../fetch").nodeZlib;
+		});
+		expect(nodeZlib({}, undefined)).toBeUndefined();
+		expect(nodeZlib({}, {})).toBeUndefined();
+		expect(
+			nodeZlib(
+				{},
+				{
+					require: () => {
+						throw new Error("Cannot find module 'zlib'");
+					},
+				}
+			)
+		).toBeUndefined();
+		expect(nodeZlib({}, module).gunzipSync).toEqual(expect.any(Function));
+		expect(nodeZlib({ getBuiltinModule: () => "builtin" }, undefined)).toBe("builtin");
+	});
+
+	it("is false for the node-fetch fallback when the builtin loader returns no zlib", () => {
 		const getBuiltinModule = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
 		Object.defineProperty(process, "getBuiltinModule", { value: () => undefined, configurable: true });
 		try {

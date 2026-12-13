@@ -21,7 +21,6 @@ describe.each([
 		let globalFetch;
 		// Installed after the SDK loaded without a global fetch: the fallback must never call it.
 		const sentinelFetch = jest.fn(() => Promise.reject(new Error("the node-fetch fallback used the global fetch")));
-		// Spells the Content-Encoding label the server sends (the coding itself is unchanged).
 		let label = (coding) => coding;
 		let server;
 		let baseUrl;
@@ -257,6 +256,7 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(response.ok).toBe(false);
 		expect(response.statusText).toBe("Unit Rejected");
 		expect(response.headers.get("x-probe")).toBe("kept");
+		expect(response.headers.get("content-encoding")).toBe("GZIP");
 		expect(await response.text()).toBe("bad unit");
 	});
 
@@ -272,7 +272,37 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(await response.text()).toBe("");
 	});
 
-	it("rejects a body whose label does not match its coding", async () => {
-		await expect(serve(200, { "Content-Encoding": "Br" }, zlib.gzipSync(json))).rejects.toThrow();
+	it("passes a body that does not decode through with its status, as node-fetch does", async () => {
+		const body = zlib.gzipSync("unauthorized");
+		const response = await serve(401, { "Content-Encoding": "Br" }, body);
+		expect(response.status).toBe(401);
+		expect(await response.buffer()).toEqual(body);
+	});
+
+	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {
+		reply = (res) => {
+			res.writeHead(404, { "Content-Encoding": "Deflate" });
+			res.end();
+		};
+		const inflateRaw = jest.spyOn(zlib, "inflateRaw");
+		try {
+			const response = await fallbackFetch(`${baseUrl}/context`, { method });
+			expect(response.status).toBe(404);
+			expect(await response.text()).toBe("");
+			expect(inflateRaw).not.toHaveBeenCalled();
+		} finally {
+			inflateRaw.mockRestore();
+		}
+	});
+
+	it("does decode a Deflate-labelled GET body (the zlib spy above can see it)", async () => {
+		const inflateRaw = jest.spyOn(zlib, "inflateRaw");
+		try {
+			const response = await serve(200, { "Content-Encoding": "Deflate" }, zlib.deflateRawSync(json));
+			expect(await response.json()).toEqual({ experiments: [] });
+			expect(inflateRaw).toHaveBeenCalledTimes(1);
+		} finally {
+			inflateRaw.mockRestore();
+		}
 	});
 });

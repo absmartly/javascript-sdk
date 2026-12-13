@@ -24,19 +24,20 @@ function getFetchImplementation() {
 			decodesBrotli = hasNodeBrotli() && isNodeBuiltinFetch(globalFetch) && builtinFetchIgnoresCodingCase();
 			return globalFetch.bind(globalObj);
 		}
-		const zlib = hasNodeBrotli() ? nodeZlib() : undefined;
+		const zlib = hasNodeBrotli()
+			? nodeZlib(process, typeof module !== "undefined" ? (module as unknown as Record<string, unknown>) : undefined)
+			: undefined;
 		decodesBrotli = zlib !== undefined;
 		return function (url: string, opts: Record<string, unknown>) {
-			return new Promise((resolve, reject) => {
-				import("node-fetch")
-					.then((fetchNode) =>
-						fetchNode
-							.default(url.replace(/^\/\//g, "https://"), opts)
-							.then((response) => (zlib ? decodeIgnoringCodingCase(zlib, fetchNode, response) : response))
+			return import("node-fetch").then((fetchNode) =>
+				fetchNode
+					.default(url.replace(/^\/\//g, "https://"), opts)
+					.then((response) =>
+						zlib && String(opts?.method).toUpperCase() !== "HEAD"
+							? decodeIgnoringCodingCase(zlib, fetchNode, response)
+							: response
 					)
-					.then(resolve)
-					.catch(reject);
-			});
+			);
 		};
 	}
 
@@ -80,12 +81,12 @@ type NodeFetchResponse = Awaited<ReturnType<NodeFetchModule["default"]>>;
 
 // Node's zlib, loaded at run time so that bundlers building the published es/ and lib/ files for the web never
 // see a `zlib` import: process.getBuiltinModule (Node 20.16, 22.3), else the CommonJS module's own require.
-function nodeZlib(): Zlib | undefined {
-	const nodeProcess = process as { getBuiltinModule?: (id: string) => unknown };
-	if (typeof nodeProcess.getBuiltinModule === "function") {
-		return nodeProcess.getBuiltinModule("zlib") as Zlib;
+/** @internal */
+export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unknown> | undefined): Zlib | undefined {
+	const getBuiltinModule = (nodeProcess as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule;
+	if (typeof getBuiltinModule === "function") {
+		return getBuiltinModule.call(nodeProcess, "zlib") as Zlib;
 	}
-	const commonJsModule = typeof module !== "undefined" ? (module as unknown as Record<string, unknown>) : undefined;
 	const load = commonJsModule?.[["req", "uire"].join("")];
 	if (typeof load === "function") {
 		try {
@@ -99,7 +100,8 @@ function nodeZlib(): Zlib | undefined {
 
 // node-fetch 2 decodes only the exact lowercase labels (`br`, `gzip`, `x-gzip`, `deflate`, `x-deflate`) and passes
 // any other spelling (`Br`, `GZIP`) through still encoded. Content-codings are case-insensitive (RFC 9110), so such
-// a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw.
+// a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw. A body
+// that does not decode is passed through as received, as node-fetch 2 (and so 1.14.1) did with these labels.
 function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
 	const label = response.headers.get("content-encoding");
 	const coding = String(label ?? "").toLowerCase();
@@ -114,14 +116,10 @@ function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, respon
 	}
 	return response.buffer().then(
 		(encoded) =>
-			new Promise<NodeFetchResponse>((resolve, reject) => {
+			new Promise<NodeFetchResponse>((resolve) => {
 				const done = (error: Error | null, decoded: Buffer) => {
-					if (error) {
-						reject(error);
-						return;
-					}
 					resolve(
-						new fetchNode.Response(decoded, {
+						new fetchNode.Response(error ? encoded : decoded, {
 							url: response.url,
 							status: response.status,
 							statusText: response.statusText,

@@ -27,7 +27,9 @@
 - Content-coding names are case-insensitive (RFC 9110). The bundled `node-fetch`
   fallback decoded only the exact lowercase labels, so a context a proxy
   labelled `Br`, `GZIP` or `Deflate` failed to load; the SDK now decodes those
-  bodies, keeping the response status and headers.
+  bodies, keeping the response status, headers and url. A `HEAD` response is
+  never decoded, and a body that does not decode is passed through unchanged, as
+  before.
 
 ## 1.14.1
 

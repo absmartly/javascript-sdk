@@ -11,7 +11,6 @@ describe("Client", () => {
 	beforeEach(() => {
 		jest.useFakeTimers("legacy");
 		jest.spyOn(global, "setTimeout");
-		// The fetch the SDK picked decodes br (Node's own fetch or the bundled node-fetch), whatever the host Node.
 		jest.requireMock("../fetch").decodesBrotli = true;
 	});
 
