@@ -202,6 +202,12 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	it("is false for those shapes under another name", () => {
 		expect(load({ fetch: fetchShaped("wrapped", node18Body) })).toBe(false);
 		expect(load({ fetch: fetchShaped("wrapped", node20Body) })).toBe(false);
+		expect(load({ fetch: fetchShaped("fetchWrapped", node18Body) })).toBe(false);
+	});
+
+	it("is false for a fetch that only mentions Node's undici loader", () => {
+		const mentions = " /* lazyUndici() internal/deps/undici/undici */ return originalFetch(input, init); ";
+		expect(load({ fetch: fetchShaped("fetch", mentions) })).toBe(false);
 	});
 
 	it("is false for a global fetch the application installed, on any Node", () => {
