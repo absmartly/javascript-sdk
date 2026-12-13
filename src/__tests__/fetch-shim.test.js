@@ -253,6 +253,17 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 		}
 	});
 
+	it("is false for the node-fetch fallback when zlib cannot be loaded (a bundled Node server on Node < 20.16)", () => {
+		const getBuiltinModule = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
+		Object.defineProperty(process, "getBuiltinModule", { value: () => undefined, configurable: true });
+		try {
+			expect(load({ fetch: undefined })).toBe(false);
+		} finally {
+			if (getBuiltinModule) Object.defineProperty(process, "getBuiltinModule", getBuiltinModule);
+			else delete process.getBuiltinModule;
+		}
+	});
+
 	it("is false on a Node without Brotli, with either fetch", () => {
 		expect(load({ versions: { brotli: undefined } })).toBe(false);
 		expect(load({ fetch: undefined, versions: { brotli: undefined } })).toBe(false);

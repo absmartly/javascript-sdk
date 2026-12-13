@@ -243,6 +243,7 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		};
 		const response = await fallbackFetch(`${baseUrl}/context`, {});
 		expect(response.status).toBe(400);
+		expect(response.url).toBe(`${baseUrl}/context`);
 		expect(response.ok).toBe(false);
 		expect(response.statusText).toBe("Unit Rejected");
 		expect(response.headers.get("x-probe")).toBe("kept");

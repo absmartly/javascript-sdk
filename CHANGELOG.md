@@ -15,10 +15,12 @@
   known to decode br: Node's own fetch on Node 18.17+, 20.1+ or 21+, or the
   bundled `node-fetch` (Node < 18). A global fetch your application installed or
   wrapped (on any Node), Node 18.0 to 18.16 and 19 to 20.0 (whose own fetch
-  cannot read a `Br` or `GZIP` label), a Node build without Brotli, Bun, Deno,
-  browsers, web workers and React Native keep choosing their own
-  `Accept-Encoding`. `auth: false` requests still send no headers. No new
-  dependency: both fetches decode with Node's built-in `zlib`.
+  cannot read a `Br` or `GZIP` label), an application that bundles the SDK into
+  its own Node server bundle on Node before 20.16 or 22.3 (the SDK cannot load
+  `zlib` there), a Node build without Brotli, Bun, Deno, browsers, web workers
+  and React Native keep choosing their own `Accept-Encoding`. `auth: false`
+  requests still send no headers. No new dependency: both fetches decode with
+  Node's built-in `zlib`.
 
 ### Fixed
 
