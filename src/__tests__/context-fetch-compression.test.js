@@ -316,41 +316,46 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(await response.text()).toBe("");
 	});
 
-	it.each([
-		[
-			"before",
-			(controller, real) =>
-				function (...args) {
-					controller.abort();
-					return real(...args);
-				},
-		],
-		[
-			"during",
-			(controller, real) =>
-				function (input, callback) {
-					return real(input, (...result) => {
-						controller.abort();
-						callback(...result);
-					});
-				},
-		],
-	])("rejects with an AbortError when the request is cancelled %s the decode", async (_, wrap) => {
-		const controller = new AbortController();
-		const real = zlib.brotliDecompress;
-		const brotliDecompress = jest.spyOn(zlib, "brotliDecompress").mockImplementation(wrap(controller, real));
-		try {
-			reply = (res) => {
-				res.writeHead(200, { "Content-Encoding": "Br" });
-				res.end(zlib.brotliCompressSync(json));
-			};
-			const pending = fallbackFetch(`${baseUrl}/context`, { signal: controller.signal });
-			await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-			expect(brotliDecompress).toHaveBeenCalledTimes(1);
-		} finally {
-			brotliDecompress.mockRestore();
+	// Each decoder, cancelled just before it runs and while it runs (the wrapper aborts as its callback fires).
+	const cancelCases = [
+		["Br", "brotliDecompress", () => zlib.brotliCompressSync(json)],
+		["GZIP", "gunzip", () => zlib.gzipSync(json)],
+		["Deflate", "inflate", () => zlib.deflateSync(json)],
+		["Deflate", "inflateRaw", () => zlib.deflateRawSync(json)],
+	].flatMap((entry) => [
+		[...entry, "before"],
+		[...entry, "during"],
+	]);
+
+	it.each(cancelCases)(
+		"rejects a %s body decoded by %s with node-fetch's AbortError when cancelled %s the decode",
+		async (label, decoder, encode, when) => {
+			const controller = new AbortController();
+			const real = zlib[decoder];
+			const spy = jest.spyOn(zlib, decoder).mockImplementation((input, ...rest) => {
+				const callback = rest.pop();
+				if (when === "before") controller.abort();
+				return real(input, ...rest, (...result) => {
+					if (when === "during") controller.abort();
+					callback(...result);
+				});
+			});
+			try {
+				reply = (res) => {
+					res.writeHead(200, { "Content-Encoding": label });
+					res.end(encode());
+				};
+				const pending = fallbackFetch(`${baseUrl}/context`, { signal: controller.signal });
+				await expect(pending).rejects.toMatchObject({
+					name: "AbortError",
+					message: "The user aborted a request.",
+				});
+				expect(spy).toHaveBeenCalled();
+			} finally {
+				spy.mockRestore();
+			}
 		}
-	});
+	);
 
 	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {
 		reply = (res) => {
