@@ -256,9 +256,9 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(await response.text()).toBe(`${"x".repeat(64)}tail`);
 	});
 
-	it("leaves a body-less 304 alone", async () => {
-		const response = await serve(304, { "Content-Encoding": "Br" }, undefined);
-		expect(response.status).toBe(304);
+	it.each([204, 304])("leaves a body-less %d alone", async (statusCode) => {
+		const response = await serve(statusCode, { "Content-Encoding": "Br" }, undefined);
+		expect(response.status).toBe(statusCode);
 		expect(await response.text()).toBe("");
 	});
 
