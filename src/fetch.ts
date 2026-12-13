@@ -24,14 +24,15 @@ function getFetchImplementation() {
 			decodesBrotli = hasNodeBrotli() && isNodeBuiltinFetch(globalFetch) && builtinFetchIgnoresCodingCase();
 			return globalFetch.bind(globalObj);
 		}
-		decodesBrotli = hasNodeBrotli();
+		const zlib = hasNodeBrotli() ? nodeZlib() : undefined;
+		decodesBrotli = zlib !== undefined;
 		return function (url: string, opts: Record<string, unknown>) {
 			return new Promise((resolve, reject) => {
 				import("node-fetch")
 					.then((fetchNode) =>
 						fetchNode
 							.default(url.replace(/^\/\//g, "https://"), opts)
-							.then((response) => decodeIgnoringCodingCase(fetchNode, response))
+							.then((response) => (zlib ? decodeIgnoringCodingCase(zlib, fetchNode, response) : response))
 					)
 					.then(resolve)
 					.catch(reject);
@@ -49,8 +50,10 @@ function getFetchImplementation() {
 /** @internal */
 export let decodesBrotli = false;
 
+// Bun and Deno report a Node version too, but their fetch and node-fetch shims decode content-codings themselves.
 function hasNodeBrotli() {
-	return typeof process !== "undefined" && !!process.versions?.node && !!process.versions.brotli;
+	if (typeof process === "undefined" || !process.versions?.node || !process.versions.brotli) return false;
+	return !process.versions.bun && !(typeof globalThis !== "undefined" && "Deno" in globalThis);
 }
 
 // Node's own fetch is a function named `fetch` whose source loads Node's bundled undici: `lazyUndici()` on
@@ -71,17 +74,35 @@ function builtinFetchIgnoresCodingCase() {
 	return major >= 21 || (major === 20 && minor >= 1) || (major === 18 && minor >= 17);
 }
 
+type Zlib = typeof import("zlib");
 type NodeFetchModule = typeof import("node-fetch");
 type NodeFetchResponse = Awaited<ReturnType<NodeFetchModule["default"]>>;
+
+// Node's zlib, loaded at run time so that bundlers building the published es/ and lib/ files for the web never
+// see a `zlib` import: process.getBuiltinModule (Node 20.16, 22.3), else the CommonJS module's own require.
+function nodeZlib(): Zlib | undefined {
+	const nodeProcess = process as { getBuiltinModule?: (id: string) => unknown };
+	if (typeof nodeProcess.getBuiltinModule === "function") {
+		return nodeProcess.getBuiltinModule("zlib") as Zlib;
+	}
+	const commonJsModule = typeof module !== "undefined" ? (module as unknown as Record<string, unknown>) : undefined;
+	const load = commonJsModule?.[["req", "uire"].join("")];
+	if (typeof load === "function") {
+		try {
+			return load.call(commonJsModule, "zlib") as Zlib;
+		} catch (error) {
+			return undefined;
+		}
+	}
+	return undefined;
+}
 
 // node-fetch 2 decodes only the exact lowercase labels (`br`, `gzip`, `x-gzip`, `deflate`, `x-deflate`) and passes
 // any other spelling (`Br`, `GZIP`) through still encoded. Content-codings are case-insensitive (RFC 9110), so such
 // a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw.
-function decodeIgnoringCodingCase(fetchNode: NodeFetchModule, response: NodeFetchResponse) {
+function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
 	const label = response.headers.get("content-encoding");
-	const coding = String(label ?? "")
-		.trim()
-		.toLowerCase();
+	const coding = String(label ?? "").toLowerCase();
 	const decodedByNodeFetch = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
 	if (
 		label === coding ||
@@ -91,36 +112,34 @@ function decodeIgnoringCodingCase(fetchNode: NodeFetchModule, response: NodeFetc
 	) {
 		return response;
 	}
-	return import("zlib").then((zlib) =>
-		response.buffer().then(
-			(encoded) =>
-				new Promise<NodeFetchResponse>((resolve, reject) => {
-					const done = (error: Error | null, decoded: Buffer) => {
-						if (error) {
-							reject(error);
-							return;
-						}
-						resolve(
-							new fetchNode.Response(decoded, {
-								url: response.url,
-								status: response.status,
-								statusText: response.statusText,
-								headers: response.headers,
-							})
-						);
-					};
-					const lenient = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
-					if (coding === "br") {
-						zlib.brotliDecompress(encoded, done);
-					} else if (coding === "gzip" || coding === "x-gzip") {
-						zlib.gunzip(encoded, lenient, done);
-					} else if ((encoded[0] & 0x0f) === 0x08) {
-						zlib.inflate(encoded, done);
-					} else {
-						zlib.inflateRaw(encoded, done);
+	return response.buffer().then(
+		(encoded) =>
+			new Promise<NodeFetchResponse>((resolve, reject) => {
+				const done = (error: Error | null, decoded: Buffer) => {
+					if (error) {
+						reject(error);
+						return;
 					}
-				})
-		)
+					resolve(
+						new fetchNode.Response(decoded, {
+							url: response.url,
+							status: response.status,
+							statusText: response.statusText,
+							headers: response.headers,
+						})
+					);
+				};
+				const lenient = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
+				if (coding === "br") {
+					zlib.brotliDecompress(encoded, done);
+				} else if (coding === "gzip" || coding === "x-gzip") {
+					zlib.gunzip(encoded, lenient, done);
+				} else if ((encoded[0] & 0x0f) === 0x08) {
+					zlib.inflate(encoded, done);
+				} else {
+					zlib.inflateRaw(encoded, done);
+				}
+			})
 	);
 }
 

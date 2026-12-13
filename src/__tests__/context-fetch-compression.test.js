@@ -185,3 +185,83 @@ describe.each([
 		expect(refreshed).toBe(2);
 	});
 });
+
+describe("node-fetch fallback: content-coding labels in any case", () => {
+	let fallbackFetch;
+	let server;
+	let baseUrl;
+	let reply;
+	const globalFetch = global.fetch;
+
+	beforeAll((done) => {
+		delete global.fetch;
+		jest.isolateModules(() => {
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			fallbackFetch = require("../fetch").default;
+		});
+		global.fetch = globalFetch;
+		server = http.createServer((req, res) => {
+			req.resume();
+			req.on("end", () => reply(res));
+		});
+		server.listen(0, "127.0.0.1", () => {
+			baseUrl = `http://127.0.0.1:${server.address().port}`;
+			done();
+		});
+	});
+
+	afterAll((done) => {
+		server.close(done);
+		server.closeIdleConnections?.();
+	});
+
+	const serve = (statusCode, headers, body) => {
+		reply = (res) => {
+			res.writeHead(statusCode, headers);
+			res.end(body);
+		};
+		return fallbackFetch(`${baseUrl}/context`, {});
+	};
+	const json = Buffer.from('{"experiments":[]}');
+
+	it.each([
+		["Br", zlib.brotliCompressSync(json)],
+		["BR", zlib.brotliCompressSync(json)],
+		["GZIP", zlib.gzipSync(json)],
+		["X-GZIP", zlib.gzipSync(json)],
+		["Deflate", zlib.deflateSync(json)],
+		["DEFLATE", zlib.deflateRawSync(json)],
+	])("decodes a body labelled %j", async (label, body) => {
+		const response = await serve(200, { "Content-Encoding": label }, body);
+		expect(await response.json()).toEqual({ experiments: [] });
+	});
+
+	it("keeps the status, status text and headers of a decoded response", async () => {
+		reply = (res) => {
+			res.writeHead(400, "Unit Rejected", { "Content-Encoding": "GZIP", "X-Probe": "kept" });
+			res.end(zlib.gzipSync("bad unit"));
+		};
+		const response = await fallbackFetch(`${baseUrl}/context`, {});
+		expect(response.status).toBe(400);
+		expect(response.ok).toBe(false);
+		expect(response.statusText).toBe("Unit Rejected");
+		expect(response.headers.get("x-probe")).toBe("kept");
+		expect(await response.text()).toBe("bad unit");
+	});
+
+	it("decodes a truncated gzip body as far as it goes, as node-fetch does for gzip", async () => {
+		const whole = zlib.gzipSync(Buffer.from(`${"x".repeat(64)}tail`));
+		const response = await serve(200, { "Content-Encoding": "GZIP" }, whole.subarray(0, whole.length - 8));
+		expect(await response.text()).toBe(`${"x".repeat(64)}tail`);
+	});
+
+	it("leaves a body-less 304 alone", async () => {
+		const response = await serve(304, { "Content-Encoding": "Br" }, undefined);
+		expect(response.status).toBe(304);
+		expect(await response.text()).toBe("");
+	});
+
+	it("rejects a body whose label does not match its coding", async () => {
+		await expect(serve(200, { "Content-Encoding": "Br" }, zlib.gzipSync(json))).rejects.toThrow();
+	});
+});

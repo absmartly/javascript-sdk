@@ -222,6 +222,7 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	it("is false for a fetch that only mentions Node's undici loader", () => {
 		const mentions = " /* lazyUndici() internal/deps/undici/undici */ return originalFetch(input, init); ";
 		expect(load({ fetch: fetchShaped("fetch", mentions) })).toBe(false);
+		expect(load({ fetch: fetchShaped("fetch", " return mylazyUndici().fetch(input, init); ") })).toBe(false);
 	});
 
 	it("is false for a global fetch the application installed, on any Node", () => {
@@ -241,6 +242,17 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 		expect(load({ fetch: namedFetch })).toBe(false);
 	});
 
+	it("loads zlib for the node-fetch fallback through the module's require before Node 20.16", () => {
+		const getBuiltinModule = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
+		Object.defineProperty(process, "getBuiltinModule", { value: undefined, configurable: true });
+		try {
+			expect(load({ fetch: undefined })).toBe(true);
+		} finally {
+			if (getBuiltinModule) Object.defineProperty(process, "getBuiltinModule", getBuiltinModule);
+			else delete process.getBuiltinModule;
+		}
+	});
+
 	it("is false on a Node without Brotli, with either fetch", () => {
 		expect(load({ versions: { brotli: undefined } })).toBe(false);
 		expect(load({ fetch: undefined, versions: { brotli: undefined } })).toBe(false);
@@ -251,6 +263,8 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 			return Promise.resolve();
 		}
 		expect(load({ fetch: nativeFetch, versions: { bun: "1.4.0" } })).toBe(false);
+		expect(load({ fetch: undefined, versions: { bun: "1.4.0", brotli: "1.1.0" } })).toBe(false);
+		expect(load({ fetch: undefined, globals: { Deno: {} } })).toBe(false);
 		expect(load({ fetch: undefined, versions: { node: undefined } })).toBe(false);
 	});
 
