@@ -322,6 +322,9 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		["GZIP", "gunzip", () => zlib.gzipSync(json)],
 		["Deflate", "inflate", () => zlib.deflateSync(json)],
 		["Deflate", "inflateRaw", () => zlib.deflateRawSync(json)],
+		// A body that does not decode (passed through) and an empty GZIP body (decoded twice) are cancellable too.
+		["Br", "brotliDecompress", () => Buffer.from("not brotli")],
+		["GZIP", "gunzip", () => zlib.gzipSync(Buffer.alloc(0))],
 	].flatMap((entry) => [
 		[...entry, "before"],
 		[...entry, "during"],
