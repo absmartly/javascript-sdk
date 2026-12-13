@@ -94,18 +94,20 @@ describe.each([
 		server.closeIdleConnections?.();
 	});
 
-	const createAndRefresh = async () => {
+	// requestOptions, when given, is passed to both the create and the refresh fetch.
+	const createAndRefresh = async (requestOptions) => {
 		const sdk = new SDK({ endpoint: baseUrl, apiKey: "k", application: "website", environment: "test" });
 		contextResponse = { experiments: [experiment(0)] };
 		const context = sdk.createContext(
 			{ units: { session_id: "e791e240fcd3df7d238cfc285f475e8152fcc0ec" } },
-			{ publishDelay: -1, refreshPeriod: 0 }
+			{ publishDelay: -1, refreshPeriod: 0 },
+			requestOptions
 		);
 		await context.ready();
 		const created = context.peek("exp_test_ab");
 
 		contextResponse = { experiments: [experiment(2)] };
-		await context.refresh();
+		await context.refresh(requestOptions);
 		return { context, created, refreshed: context.peek("exp_test_ab") };
 	};
 
@@ -120,6 +122,19 @@ describe.each([
 			expect(advertised(accept, "br")).toBe(true);
 			expect(advertised(accept, "gzip")).toBe(true);
 		}
+		expect(created).toBe(1);
+		expect(refreshed).toBe(2);
+	});
+
+	it("advertises br when create and refresh pass their own request options", async () => {
+		allowed = ["br", "gzip", "identity"];
+		const { context, created, refreshed } = await createAndRefresh({
+			signal: new AbortController().signal,
+			timeout: 5000,
+		});
+
+		expect(context.isFailed()).toBe(false);
+		expect(fetches.map((f) => f.served)).toEqual(["br", "br"]);
 		expect(created).toBe(1);
 		expect(refreshed).toBe(2);
 	});

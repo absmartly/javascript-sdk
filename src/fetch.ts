@@ -43,6 +43,7 @@ function getFetchImplementation() {
 // fallback, or Node's own fetch (undici). The client then requests br on the context GET. False for any other
 // fetch (browsers, workers, React Native, Bun, Deno, or a global fetch the application installed or wrapped),
 // which keeps choosing its own Accept-Encoding.
+/** @internal */
 export let decodesBrotli = false;
 
 function hasNodeBrotli() {
