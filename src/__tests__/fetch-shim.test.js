@@ -146,8 +146,12 @@ describe("fetch implementation resolver", () => {
 describe("fetch implementation resolver: decodesBrotli", () => {
 	const originalFetch = global.fetch;
 
-	// Loads a fresh ../fetch with the given globals and process.versions overrides (undefined removes a key).
-	const load = ({ fetch: globalFetch = originalFetch, versions = {}, globals = {} } = {}) => {
+	// Loads a fresh ../fetch with the given globals and process.versions overrides. An explicit
+	// `fetch: undefined` removes the global fetch (so ../fetch picks the node-fetch fallback); an omitted
+	// `fetch` keeps Node's own.
+	const load = (opts = {}) => {
+		const { versions = {}, globals = {} } = opts;
+		const globalFetch = "fetch" in opts ? opts.fetch : originalFetch;
 		const saved = Object.keys(versions).map((key) => [key, Object.getOwnPropertyDescriptor(process.versions, key)]);
 		for (const [key, value] of Object.entries(versions)) {
 			Object.defineProperty(process.versions, key, { value, configurable: true, enumerable: true });
@@ -183,6 +187,17 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	});
 
 	it("is true for the bundled node-fetch when Node has no global fetch", () => {
+		let usedGlobalFetch;
+		jest.isolateModules(() => {
+			delete global.fetch;
+			try {
+				// eslint-disable-next-line @typescript-eslint/no-var-requires
+				usedGlobalFetch = require("../fetch").default.name === "bound fetch";
+			} finally {
+				global.fetch = originalFetch;
+			}
+		});
+		expect(usedGlobalFetch).toBe(false);
 		expect(load({ fetch: undefined })).toBe(true);
 	});
 
