@@ -4,12 +4,13 @@ import zlib from "zlib";
 // Hermetic: a real local HTTP server (plain http, like the cross-SDK context
 // server) that negotiates the GET /context body encoding from the SDK's own
 // Accept-Encoding, preferring br > gzip > identity, and records what it served.
-// The global-fetch lane needs a host whose own fetch decodes br in any label case (Node 18.17+, 20.1+, 21+);
-// on an older host it is skipped and the fallback lane still runs.
-const [hostMajor, hostMinor] = process.versions.node.split(".").map(Number);
-const hostFetchDecodesBrotli =
-	typeof global.fetch === "function" &&
-	(hostMajor >= 21 || (hostMajor === 20 && hostMinor >= 1) || (hostMajor === 18 && hostMinor >= 17));
+// The global-fetch lane runs only where the SDK asks the host's own fetch for br; elsewhere (Node 16, 18.0 to
+// 18.16, 19 to 20.0) it is skipped and the fallback lane still runs.
+let hostFetchDecodesBrotli = false;
+jest.isolateModules(() => {
+	// eslint-disable-next-line @typescript-eslint/no-var-requires
+	hostFetchDecodesBrotli = typeof global.fetch === "function" && require("../fetch").decodesBrotli;
+});
 
 describe.each([
 	["global fetch", false, hostFetchDecodesBrotli ? describe : describe.skip],
@@ -267,9 +268,26 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 	});
 
 	it.each([204, 304])("leaves a body-less %d alone", async (statusCode) => {
-		const response = await serve(statusCode, { "Content-Encoding": "Br" }, undefined);
-		expect(response.status).toBe(statusCode);
-		expect(await response.text()).toBe("");
+		const brotliDecompress = jest.spyOn(zlib, "brotliDecompress");
+		try {
+			const response = await serve(statusCode, { "Content-Encoding": "Br" }, undefined);
+			expect(response.status).toBe(statusCode);
+			expect(await response.text()).toBe("");
+			expect(brotliDecompress).not.toHaveBeenCalled();
+		} finally {
+			brotliDecompress.mockRestore();
+		}
+	});
+
+	it("leaves a lowercase label to node-fetch, which already decoded it", async () => {
+		const gunzip = jest.spyOn(zlib, "gunzip");
+		try {
+			const response = await serve(200, { "Content-Encoding": "gzip" }, zlib.gzipSync(json));
+			expect(await response.json()).toEqual({ experiments: [] });
+			expect(gunzip).not.toHaveBeenCalled();
+		} finally {
+			gunzip.mockRestore();
+		}
 	});
 
 	it("passes a body that does not decode through with its status, as node-fetch does", async () => {
