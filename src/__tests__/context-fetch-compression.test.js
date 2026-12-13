@@ -305,6 +305,53 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(await response.buffer()).toEqual(body);
 	});
 
+	it("keeps the text of a malformed GZIP-labelled error body, as for lowercase gzip", async () => {
+		const response = await serve(401, { "Content-Encoding": "GZIP" }, Buffer.from("x"));
+		expect(response.status).toBe(401);
+		expect(await response.text()).toBe("x");
+	});
+
+	it("loads an empty gzip body labelled GZIP", async () => {
+		const response = await serve(200, { "Content-Encoding": "GZIP" }, zlib.gzipSync(Buffer.alloc(0)));
+		expect(await response.text()).toBe("");
+	});
+
+	it.each([
+		[
+			"before",
+			(controller, real) =>
+				function (...args) {
+					controller.abort();
+					return real(...args);
+				},
+		],
+		[
+			"during",
+			(controller, real) =>
+				function (input, callback) {
+					return real(input, (...result) => {
+						controller.abort();
+						callback(...result);
+					});
+				},
+		],
+	])("rejects with an AbortError when the request is cancelled %s the decode", async (_, wrap) => {
+		const controller = new AbortController();
+		const real = zlib.brotliDecompress;
+		const brotliDecompress = jest.spyOn(zlib, "brotliDecompress").mockImplementation(wrap(controller, real));
+		try {
+			reply = (res) => {
+				res.writeHead(200, { "Content-Encoding": "Br" });
+				res.end(zlib.brotliCompressSync(json));
+			};
+			const pending = fallbackFetch(`${baseUrl}/context`, { signal: controller.signal });
+			await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+			expect(brotliDecompress).toHaveBeenCalledTimes(1);
+		} finally {
+			brotliDecompress.mockRestore();
+		}
+	});
+
 	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {
 		reply = (res) => {
 			res.writeHead(404, { "Content-Encoding": "Deflate" });

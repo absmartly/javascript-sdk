@@ -34,7 +34,7 @@ function getFetchImplementation() {
 					.default(url.replace(/^\/\//g, "https://"), opts)
 					.then((response) =>
 						zlib && String(opts?.method).toUpperCase() !== "HEAD"
-							? decodeIgnoringCodingCase(zlib, fetchNode, response)
+							? decodeIgnoringCodingCase(zlib, fetchNode, response, opts?.signal as AbortSignal | undefined)
 							: response
 					)
 			);
@@ -44,10 +44,7 @@ function getFetchImplementation() {
 	return undefined;
 }
 
-// True when the fetch picked below is known to decode br and gzip on a Node with Brotli: the bundled node-fetch
-// fallback, or Node's own fetch (undici). The client then requests br on the context GET. False for any other
-// fetch (browsers, workers, React Native, Bun, Deno, or a global fetch the application installed or wrapped),
-// which keeps choosing its own Accept-Encoding.
+// Whether the client may ask the picked fetch for br on the context GET.
 /** @internal */
 export let decodesBrotli = false;
 
@@ -102,9 +99,14 @@ export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unk
 // any other spelling (`Br`, `GZIP`) through still encoded. Content-codings are case-insensitive (RFC 9110), so such
 // a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw. A body
 // that does not decode is passed through as received, as node-fetch 2 (and so 1.14.1) did with these labels.
-function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
+function decodeIgnoringCodingCase(
+	zlib: Zlib,
+	fetchNode: NodeFetchModule,
+	response: NodeFetchResponse,
+	signal: AbortSignal | undefined
+) {
 	const label = response.headers.get("content-encoding");
-	const coding = String(label ?? "").toLowerCase();
+	const coding = label?.toLowerCase() ?? "";
 	const decodedByNodeFetch = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
 	if (
 		label === coding ||
@@ -116,10 +118,17 @@ function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, respon
 	}
 	return response.buffer().then(
 		(encoded) =>
-			new Promise<NodeFetchResponse>((resolve) => {
-				const done = (error: Error | null, decoded: Buffer) => {
+			new Promise<NodeFetchResponse>((resolve, reject) => {
+				const respond = (body: Buffer) => {
+					// Cancelled while decoding: reject as node-fetch does for an abort during its own decode.
+					if (signal?.aborted) {
+						const error = new Error("The user aborted a request.");
+						error.name = "AbortError";
+						reject(error);
+						return;
+					}
 					resolve(
-						new fetchNode.Response(error ? encoded : decoded, {
+						new fetchNode.Response(body, {
 							url: response.url,
 							status: response.status,
 							statusText: response.statusText,
@@ -127,11 +136,20 @@ function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, respon
 						})
 					);
 				};
+				const done = (error: Error | null, decoded: Buffer) => respond(error ? encoded : decoded);
 				const lenient = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
 				if (coding === "br") {
 					zlib.brotliDecompress(encoded, done);
 				} else if (coding === "gzip" || coding === "x-gzip") {
-					zlib.gunzip(encoded, lenient, done);
+					// The lenient flush keeps a truncated body's prefix, but turns a body that is not gzip at all
+					// into nothing; that one is passed through as received instead.
+					zlib.gunzip(encoded, lenient, (error, decoded) => {
+						if (error || decoded.length > 0) {
+							done(error, decoded);
+							return;
+						}
+						zlib.gunzip(encoded, (strictError) => done(strictError, decoded));
+					});
 				} else if ((encoded[0] & 0x0f) === 0x08) {
 					zlib.inflate(encoded, done);
 				} else {
