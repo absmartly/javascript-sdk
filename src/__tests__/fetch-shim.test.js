@@ -186,19 +186,22 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 		expect(load()).toBe(true);
 	});
 
-	it("is true for the bundled node-fetch when Node has no global fetch", () => {
-		let usedGlobalFetch;
-		jest.isolateModules(() => {
-			delete global.fetch;
-			try {
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				usedGlobalFetch = require("../fetch").default.name === "bound fetch";
-			} finally {
-				global.fetch = originalFetch;
-			}
-		});
-		expect(usedGlobalFetch).toBe(false);
-		expect(load({ fetch: undefined })).toBe(true);
+	// The two shapes of Node's own fetch, rebuilt from their source text so the test does not depend on the
+	// host Node: Node 18 to 21 delegate to lazyUndici(), Node 20+ require Node's internal undici.
+	const fetchShaped = (fnName, body) =>
+		new Function(`return function ${fnName}(input, init = undefined) {${body}}`)();
+	const node18Body = " return lazyUndici().fetch(input, init); ";
+	const node20Body =
+		" const undiciModule = require('internal/deps/undici/undici'); return undiciModule.fetch(input, init); ";
+
+	it("is true for the Node 18 to 21 and the Node 20+ shapes of Node's own fetch", () => {
+		expect(load({ fetch: fetchShaped("fetch", node18Body) })).toBe(true);
+		expect(load({ fetch: fetchShaped("fetch", node20Body) })).toBe(true);
+	});
+
+	it("is false for those shapes under another name", () => {
+		expect(load({ fetch: fetchShaped("wrapped", node18Body) })).toBe(false);
+		expect(load({ fetch: fetchShaped("wrapped", node20Body) })).toBe(false);
 	});
 
 	it("is false for a global fetch the application installed, on any Node", () => {
