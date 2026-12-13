@@ -204,6 +204,19 @@ describe("fetch implementation resolver: decodesBrotli", () => {
 	it("is false for a global fetch the application installed, on any Node", () => {
 		expect(load({ fetch: nodeFetchLike })).toBe(false);
 		expect(load({ fetch: (url, opts) => originalFetch(url, opts) })).toBe(false);
+		// Named after undici, or named fetch and mentioning it, but not Node's own fetch.
+		function undiciFetch(url, opts) {
+			return originalFetch(url, opts);
+		}
+		const namedFetch = {
+			fetch(url, opts) {
+				// undici
+				return undiciFetch(url, opts);
+			},
+		}.fetch;
+		expect(load({ fetch: undiciFetch })).toBe(false);
+		expect(namedFetch.name).toBe("fetch");
+		expect(load({ fetch: namedFetch })).toBe(false);
 	});
 
 	it("is false on a Node without Brotli, with either fetch", () => {

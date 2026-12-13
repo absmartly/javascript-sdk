@@ -50,10 +50,13 @@ function hasNodeBrotli() {
 	return typeof process !== "undefined" && !!process.versions?.node && !!process.versions.brotli;
 }
 
-// Node's own fetch is a JavaScript wrapper around its bundled undici (`lazyUndici()` on Node 18, `undici` from
-// Node 20), unlike a polyfill, a native fetch (Bun, Deno) or an instrumentation wrapper.
-function isNodeBuiltinFetch(f: unknown) {
-	return /undici/i.test(Function.prototype.toString.call(f));
+// Node's own fetch is a function named `fetch` whose source loads Node's bundled undici: `lazyUndici()` on
+// Node 18, `require('internal/deps/undici/undici')` from Node 20. Application code cannot require Node's
+// `internal/` modules, so a polyfill, a wrapper (even one named after undici) or a native fetch does not match.
+function isNodeBuiltinFetch(f: (...args: never[]) => unknown) {
+	if (f.name !== "fetch") return false;
+	const source = Function.prototype.toString.call(f);
+	return /\blazyUndici\(\)\.fetch\(/.test(source) || source.indexOf("'internal/deps/undici/undici'") !== -1;
 }
 
 const impl = getFetchImplementation();
