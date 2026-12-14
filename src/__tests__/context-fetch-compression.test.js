@@ -346,6 +346,19 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		}
 	});
 
+	it("still rejects with node-fetch's AbortError when cancelled before a Br reply has arrived", async () => {
+		const controller = new AbortController();
+		reply = (res) => {
+			res.writeHead(200, { "Content-Encoding": "Br" });
+			res.write(zlib.brotliCompressSync(json).subarray(0, 4));
+			setTimeout(() => controller.abort(), 50);
+		};
+		await expect(fallbackFetch(`${baseUrl}/context`, { signal: controller.signal })).rejects.toMatchObject({
+			name: "AbortError",
+			message: "The user aborted a request.",
+		});
+	});
+
 	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {
 		reply = (res) => {
 			res.writeHead(404, { "Content-Encoding": "Deflate" });
