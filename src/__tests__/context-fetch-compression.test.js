@@ -305,7 +305,7 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(await response.buffer()).toEqual(body);
 	});
 
-	it("keeps the text of a malformed GZIP-labelled error body, as for lowercase gzip", async () => {
+	it("keeps the text of a malformed GZIP-labelled error body", async () => {
 		const response = await serve(401, { "Content-Encoding": "GZIP" }, Buffer.from("x"));
 		expect(response.status).toBe(401);
 		expect(await response.text()).toBe("x");
@@ -316,49 +316,35 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		expect(await response.text()).toBe("");
 	});
 
-	// Each decoder, cancelled just before it runs and while it runs (the wrapper aborts as its callback fires).
-	const cancelCases = [
+	// The reply has fully arrived when the SDK decodes it, so a cancel then no longer applies: like a lowercase label
+	// decoded by node-fetch (and 1.14.1), it resolves, so an acknowledged publish clears its batch.
+	it.each([
 		["Br", "brotliDecompress", () => zlib.brotliCompressSync(json)],
 		["GZIP", "gunzip", () => zlib.gzipSync(json)],
 		["Deflate", "inflate", () => zlib.deflateSync(json)],
 		["Deflate", "inflateRaw", () => zlib.deflateRawSync(json)],
-		// A body that does not decode (passed through) and an empty GZIP body (decoded twice) are cancellable too.
-		["Br", "brotliDecompress", () => Buffer.from("not brotli")],
-		["GZIP", "gunzip", () => zlib.gzipSync(Buffer.alloc(0))],
-	].flatMap((entry) => [
-		[...entry, "before"],
-		[...entry, "during"],
-	]);
-
-	it.each(cancelCases)(
-		"rejects a %s body decoded by %s with node-fetch's AbortError when cancelled %s the decode",
-		async (label, decoder, encode, when) => {
-			const controller = new AbortController();
-			const real = zlib[decoder];
-			const spy = jest.spyOn(zlib, decoder).mockImplementation((input, ...rest) => {
-				const callback = rest.pop();
-				if (when === "before") controller.abort();
-				return real(input, ...rest, (...result) => {
-					if (when === "during") controller.abort();
-					callback(...result);
-				});
+	])("resolves a %s reply cancelled during %s, as 1.14.1 does", async (label, decoder, encode) => {
+		const controller = new AbortController();
+		const real = zlib[decoder];
+		const spy = jest.spyOn(zlib, decoder).mockImplementation((input, ...rest) => {
+			const callback = rest.pop();
+			return real(input, ...rest, (...result) => {
+				controller.abort();
+				callback(...result);
 			});
-			try {
-				reply = (res) => {
-					res.writeHead(200, { "Content-Encoding": label });
-					res.end(encode());
-				};
-				const pending = fallbackFetch(`${baseUrl}/context`, { signal: controller.signal });
-				await expect(pending).rejects.toMatchObject({
-					name: "AbortError",
-					message: "The user aborted a request.",
-				});
-				expect(spy).toHaveBeenCalled();
-			} finally {
-				spy.mockRestore();
-			}
+		});
+		try {
+			reply = (res) => {
+				res.writeHead(200, { "Content-Encoding": label });
+				res.end(encode());
+			};
+			const response = await fallbackFetch(`${baseUrl}/context`, { method: "PUT", signal: controller.signal });
+			expect(controller.signal.aborted).toBe(true);
+			expect(await response.json()).toEqual({ experiments: [] });
+		} finally {
+			spy.mockRestore();
 		}
-	);
+	});
 
 	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {
 		reply = (res) => {

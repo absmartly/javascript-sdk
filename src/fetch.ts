@@ -34,7 +34,7 @@ function getFetchImplementation() {
 					.default(url.replace(/^\/\//g, "https://"), opts)
 					.then((response) =>
 						zlib && String(opts?.method).toUpperCase() !== "HEAD"
-							? decodeIgnoringCodingCase(zlib, fetchNode, response, opts?.signal as AbortSignal | undefined)
+							? decodeIgnoringCodingCase(zlib, fetchNode, response)
 							: response
 					)
 			);
@@ -99,12 +99,8 @@ export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unk
 // any other spelling (`Br`, `GZIP`) through still encoded. Content-codings are case-insensitive (RFC 9110), so such
 // a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw. A body
 // that does not decode is passed through as received, as node-fetch 2 (and so 1.14.1) did with these labels.
-function decodeIgnoringCodingCase(
-	zlib: Zlib,
-	fetchNode: NodeFetchModule,
-	response: NodeFetchResponse,
-	signal: AbortSignal | undefined
-) {
+// The whole reply has arrived by then, so a later abort no longer applies, as with node-fetch's own decoding.
+function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
 	const label = response.headers.get("content-encoding");
 	const coding = label?.toLowerCase() ?? "";
 	const decodedByNodeFetch = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
@@ -118,25 +114,16 @@ function decodeIgnoringCodingCase(
 	}
 	return response.buffer().then(
 		(encoded) =>
-			new Promise<NodeFetchResponse>((resolve, reject) => {
-				const respond = (body: Buffer) => {
-					// Cancelled while decoding: reject as node-fetch does for an abort during its own decode.
-					if (signal?.aborted) {
-						const error = new Error("The user aborted a request.");
-						error.name = "AbortError";
-						reject(error);
-						return;
-					}
+			new Promise<NodeFetchResponse>((resolve) => {
+				const done = (error: Error | null, decoded: Buffer) =>
 					resolve(
-						new fetchNode.Response(body, {
+						new fetchNode.Response(error ? encoded : decoded, {
 							url: response.url,
 							status: response.status,
 							statusText: response.statusText,
 							headers: response.headers,
 						})
 					);
-				};
-				const done = (error: Error | null, decoded: Buffer) => respond(error ? encoded : decoded);
 				const lenient = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
 				if (coding === "br") {
 					zlib.brotliDecompress(encoded, done);
