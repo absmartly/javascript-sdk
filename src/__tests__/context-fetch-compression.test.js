@@ -152,7 +152,6 @@ describe.each([
 			const expected = scheme === "https" && !hideGlobalFetch ? "br" : "gzip";
 			expect(fetches.map((f) => f.served)).toEqual([expected, expected]);
 
-			// On the wire, each request carries what the same fetch sends by itself to the same URL.
 			fetches.length = 0;
 			let fetchItself = hideGlobalFetch ? undefined : globalFetch;
 			if (!fetchItself) {
@@ -184,7 +183,7 @@ describe("the SDK sets no Accept-Encoding of its own", () => {
 			// eslint-disable-next-line no-shadow
 			global.fetch = function fetch(url, opts) {
 				// require('internal/deps/undici/undici')
-				requests.push({ url, headers: opts?.headers ?? {} });
+				requests.push({ url, headers: new Headers(opts?.headers) });
 				return Promise.resolve({
 					ok: true,
 					status: 200,
@@ -210,7 +209,7 @@ describe("the SDK sets no Accept-Encoding of its own", () => {
 
 			expect(requests.length).toBe(3);
 			for (const { headers } of requests) {
-				expect(Object.keys(headers).map((header) => header.toLowerCase())).not.toContain("accept-encoding");
+				expect(headers.has("accept-encoding")).toBe(false);
 			}
 		}
 	);
@@ -224,8 +223,9 @@ describe("the SDK passes no Accept-Encoding to the bundled node-fetch", () => {
 		requests.length = 0;
 		jest.doMock("node-fetch", () => {
 			const real = jest.requireActual("node-fetch");
+			// Read with node-fetch's own Headers, so any form it accepts (object, pairs, Headers) is seen.
 			const recorder = (url, opts) => {
-				requests.push({ url, headers: opts?.headers ?? {} });
+				requests.push({ url, headers: new real.Headers(opts?.headers) });
 				const json = opts?.method === "GET" ? { experiments: [experiment(0)] } : {};
 				return Promise.resolve(new real.Response(JSON.stringify(json), { status: 200 }));
 			};
@@ -260,7 +260,7 @@ describe("the SDK passes no Accept-Encoding to the bundled node-fetch", () => {
 
 			expect(requests.length).toBe(3);
 			for (const { headers } of requests) {
-				expect(Object.keys(headers).map((header) => header.toLowerCase())).not.toContain("accept-encoding");
+				expect(headers.has("accept-encoding")).toBe(false);
 			}
 		}
 	);

@@ -71,6 +71,8 @@ export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unk
 	return undefined;
 }
 
+const DECODED_BY_NODE_FETCH = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
+
 // node-fetch 2 decodes only the exact lowercase labels (`br`, `gzip`, `x-gzip`, `deflate`, `x-deflate`) and passes
 // any other spelling (`Br`, `GZIP`) through still encoded. Content-codings are case-insensitive (RFC 9110), so such
 // a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw. A body
@@ -80,10 +82,9 @@ export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unk
 export function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
 	const label = response.headers.get("content-encoding");
 	const coding = label?.toLowerCase() ?? "";
-	const decodedByNodeFetch = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
 	if (
 		label === coding ||
-		decodedByNodeFetch.indexOf(coding) === -1 ||
+		DECODED_BY_NODE_FETCH.indexOf(coding) === -1 ||
 		(coding === "br" && typeof zlib.brotliDecompress !== "function") ||
 		response.status === 204 ||
 		response.status === 304
@@ -102,12 +103,12 @@ export function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule,
 							headers: response.headers,
 						})
 					);
-				// zlib.constants arrived in Node 7; Node 6 has the same flush flag on zlib itself.
-				const syncFlush = (zlib.constants ?? (zlib as unknown as { Z_SYNC_FLUSH: number })).Z_SYNC_FLUSH;
-				const lenient = { flush: syncFlush, finishFlush: syncFlush };
 				if (coding === "br") {
 					zlib.brotliDecompress(encoded, done);
 				} else if (coding === "gzip" || coding === "x-gzip") {
+					// zlib.constants arrived in Node 7; Node 6 has the same flush flag on zlib itself.
+					const syncFlush = (zlib.constants ?? (zlib as unknown as { Z_SYNC_FLUSH: number })).Z_SYNC_FLUSH;
+					const lenient = { flush: syncFlush, finishFlush: syncFlush };
 					// The lenient flush keeps a truncated body's prefix, but turns a body that is not gzip at all
 					// into nothing; that one is passed through as received instead.
 					zlib.gunzip(encoded, lenient, (error, decoded) => {
