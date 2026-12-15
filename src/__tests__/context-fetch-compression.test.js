@@ -146,14 +146,27 @@ describe.each([
 			contextResponse = { experiments: [experiment(2)] };
 			await context.refresh();
 			expect(context.peek("exp_test_ab")).toBe(2);
+			const sdkAccepts = fetches.map((f) => f.accept);
 
 			// br over https from Node's own fetch; gzip over http, and from node-fetch (whose default is gzip,deflate).
 			const expected = scheme === "https" && !hideGlobalFetch ? "br" : "gzip";
 			expect(fetches.map((f) => f.served)).toEqual([expected, expected]);
-			for (const { accept } of fetches) {
-				expect(accept).not.toMatch(/^br, gzip$/);
-				expect(offers(accept, "br")).toBe(expected === "br");
+
+			// The SDK leaves Accept-Encoding to the fetch: each request carries exactly what that same fetch sends
+			// by itself to the same URL (a bare call, no SDK), so a header the SDK added, of any value, shows here.
+			fetches.length = 0;
+			let fetchItself = hideGlobalFetch ? undefined : globalFetch;
+			if (!fetchItself) {
+				jest.isolateModules(() => {
+					// eslint-disable-next-line @typescript-eslint/no-var-requires
+					fetchItself = require("node-fetch").default;
+				});
 			}
+			await (await fetchItself(`${baseUrl}/context?application=website&environment=test`)).text();
+			const [own] = fetches.map((f) => f.accept);
+			expect(own).toBeDefined();
+			expect(offers(own, "br")).toBe(expected === "br");
+			expect(sdkAccepts).toEqual([own, own]);
 		});
 	})
 );
@@ -319,7 +332,6 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		});
 	});
 
-	// Loads a fresh fallback with process.versions overrides (undefined removes a key) or extra globals.
 	const fallbackWith = (versions, globals = {}) => {
 		const saved = Object.keys(versions).map((key) => [key, Object.getOwnPropertyDescriptor(process.versions, key)]);
 		for (const [key, value] of Object.entries(versions)) {
@@ -372,6 +384,31 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		} finally {
 			Object.defineProperty(zlib, "brotliDecompress", brotliDecompress);
 		}
+	});
+
+	// Node 6 (the declared floor) has no zlib.constants and no Brotli; its flush flag is zlib.Z_SYNC_FLUSH.
+	it.each([
+		["GZIP", () => zlib.gzipSync(json)],
+		["Deflate", () => zlib.deflateSync(json)],
+		["DEFLATE", () => zlib.deflateRawSync(json)],
+	])("decodes a %s body with Node 6's zlib, which has no zlib.constants", async (label, encode) => {
+		let decode;
+		jest.isolateModules(() => {
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			decode = require("../fetch").decodeIgnoringCodingCase;
+		});
+		const node6Zlib = {
+			Z_SYNC_FLUSH: zlib.constants.Z_SYNC_FLUSH,
+			gunzip: zlib.gunzip,
+			inflate: zlib.inflate,
+			inflateRaw: zlib.inflateRaw,
+		};
+		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		const nodeFetch = require("node-fetch");
+		const encoded = encode();
+		const response = new nodeFetch.Response(encoded, { status: 200, headers: { "Content-Encoding": label } });
+		const decoded = await decode(node6Zlib, nodeFetch, response);
+		expect(await decoded.json()).toEqual({ experiments: [] });
 	});
 
 	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {

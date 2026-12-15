@@ -481,7 +481,9 @@ and decodes the response:
 
 The SDK does not add `br` itself because an application-provided fetch may not be able to decode Brotli. Responses
 without compression always work. Encoding names are case-insensitive: a response a proxy labels `Br` or `GZIP` is
-decoded by the bundled `node-fetch` and by Node's built-in fetch from Node 18.17 and 20.1.
+decoded by Node's built-in fetch from Node 18.17 and 20.1, and by the bundled `node-fetch`. The bundled `node-fetch`
+leaves a `br` body encoded on a Node whose zlib has no Brotli decoder (before Node 10.16 and 11.7), as `node-fetch`
+does for a lowercase `br` label.
 
 ## Node.js Usage
 

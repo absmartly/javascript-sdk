@@ -12,7 +12,9 @@
   The SDK now decodes those bodies, keeping the response status, headers and
   url, so they load and errors read as the server's text. A `HEAD` response is
   never decoded, and a body that does not decode is passed through unchanged, as
-  before. No new dependency: the SDK uses Node's built-in `zlib`.
+  before. No new dependency: the SDK uses Node's built-in `zlib`, back to Node 6
+  (whose zlib has no `constants` and no Brotli; a `br` body stays encoded there,
+  as with `node-fetch`).
 
 ### Notes
 

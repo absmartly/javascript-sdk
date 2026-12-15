@@ -76,7 +76,8 @@ export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unk
 // a body is decoded here, as node-fetch would have: gzip with its lenient flush, deflate zlib-wrapped or raw. A body
 // that does not decode is passed through as received, as node-fetch 2 (and so 1.14.1) did with these labels.
 // The whole reply has arrived by then, so a later abort no longer applies, as with node-fetch's own decoding.
-function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
+/** @internal */
+export function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, response: NodeFetchResponse) {
 	const label = response.headers.get("content-encoding");
 	const coding = label?.toLowerCase() ?? "";
 	const decodedByNodeFetch = ["br", "gzip", "x-gzip", "deflate", "x-deflate"];
@@ -101,7 +102,9 @@ function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, respon
 							headers: response.headers,
 						})
 					);
-				const lenient = { flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH };
+				// zlib.constants arrived in Node 7; Node 6 has the same flush flag on zlib itself.
+				const syncFlush = (zlib.constants ?? (zlib as unknown as { Z_SYNC_FLUSH: number })).Z_SYNC_FLUSH;
+				const lenient = { flush: syncFlush, finishFlush: syncFlush };
 				if (coding === "br") {
 					zlib.brotliDecompress(encoded, done);
 				} else if (coding === "gzip" || coding === "x-gzip") {
