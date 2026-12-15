@@ -171,6 +171,51 @@ describe.each([
 	})
 );
 
+describe("the SDK sets no Accept-Encoding of its own", () => {
+	const globalFetch = global.fetch;
+	afterEach(() => {
+		global.fetch = globalFetch;
+	});
+
+	// A global fetch the application installed sees exactly the SDK's headers: nothing about encodings, on any
+	// scheme, for the context read and the publish alike.
+	it.each(["https://collector.example/v1", "http://collector.example/v1", "//collector.example/v1"])(
+		"leaves it out of every request to %s",
+		async (endpoint) => {
+			const requests = [];
+			global.fetch = function recordingFetch(url, opts) {
+				requests.push({ url, headers: opts?.headers ?? {} });
+				return Promise.resolve({
+					ok: true,
+					status: 200,
+					statusText: "OK",
+					json: () => Promise.resolve(opts?.method === "GET" ? { experiments: [experiment(0)] } : {}),
+					text: () => Promise.resolve(""),
+				});
+			};
+			let SDK;
+			jest.isolateModules(() => {
+				// eslint-disable-next-line @typescript-eslint/no-var-requires
+				SDK = require("../sdk").default;
+			});
+			const sdk = new SDK({ endpoint, apiKey: "k", application: "website", environment: "test" });
+			const context = sdk.createContext(
+				{ units: { session_id: "e791e240fcd3df7d238cfc285f475e8152fcc0ec" } },
+				{ publishDelay: -1, refreshPeriod: 0 }
+			);
+			await context.ready();
+			await context.refresh();
+			context.treatment("exp_test_ab");
+			await context.publish();
+
+			expect(requests.length).toBe(3);
+			for (const { headers } of requests) {
+				expect(Object.keys(headers).map((header) => header.toLowerCase())).not.toContain("accept-encoding");
+			}
+		}
+	);
+});
+
 describe("node-fetch fallback: content-coding labels in any case", () => {
 	let fallbackFetch;
 	let server;
@@ -391,6 +436,8 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		["GZIP", () => zlib.gzipSync(json)],
 		["Deflate", () => zlib.deflateSync(json)],
 		["DEFLATE", () => zlib.deflateRawSync(json)],
+		// Truncated: only the lenient flush (zlib.Z_SYNC_FLUSH on Node 6) yields the text.
+		["GZIP", () => zlib.gzipSync(json).subarray(0, zlib.gzipSync(json).length - 8)],
 	])("decodes a %s body with Node 6's zlib, which has no zlib.constants", async (label, encode) => {
 		let decode;
 		jest.isolateModules(() => {
