@@ -152,8 +152,7 @@ describe.each([
 			const expected = scheme === "https" && !hideGlobalFetch ? "br" : "gzip";
 			expect(fetches.map((f) => f.served)).toEqual([expected, expected]);
 
-			// The SDK leaves Accept-Encoding to the fetch: each request carries exactly what that same fetch sends
-			// by itself to the same URL (a bare call, no SDK), so a header the SDK added, of any value, shows here.
+			// On the wire, each request carries what the same fetch sends by itself to the same URL.
 			fetches.length = 0;
 			let fetchItself = hideGlobalFetch ? undefined : globalFetch;
 			if (!fetchItself) {
@@ -177,8 +176,6 @@ describe("the SDK sets no Accept-Encoding of its own", () => {
 		global.fetch = globalFetch;
 	});
 
-	// A global fetch the application installed sees exactly the SDK's headers: nothing about encodings, on any
-	// scheme, for the context read and the publish alike.
 	it.each(["https://collector.example/v1", "http://collector.example/v1", "//collector.example/v1"])(
 		"leaves it out of every request to %s",
 		async (endpoint) => {
@@ -201,6 +198,56 @@ describe("the SDK sets no Accept-Encoding of its own", () => {
 				// eslint-disable-next-line @typescript-eslint/no-var-requires
 				SDK = require("../sdk").default;
 			});
+			const sdk = new SDK({ endpoint, apiKey: "k", application: "website", environment: "test" });
+			const context = sdk.createContext(
+				{ units: { session_id: "e791e240fcd3df7d238cfc285f475e8152fcc0ec" } },
+				{ publishDelay: -1, refreshPeriod: 0 }
+			);
+			await context.ready();
+			await context.refresh();
+			context.treatment("exp_test_ab");
+			await context.publish();
+
+			expect(requests.length).toBe(3);
+			for (const { headers } of requests) {
+				expect(Object.keys(headers).map((header) => header.toLowerCase())).not.toContain("accept-encoding");
+			}
+		}
+	);
+});
+
+describe("the SDK passes no Accept-Encoding to the bundled node-fetch", () => {
+	const globalFetch = global.fetch;
+	const requests = [];
+
+	beforeEach(() => {
+		requests.length = 0;
+		jest.doMock("node-fetch", () => {
+			const real = jest.requireActual("node-fetch");
+			const recorder = (url, opts) => {
+				requests.push({ url, headers: opts?.headers ?? {} });
+				const json = opts?.method === "GET" ? { experiments: [experiment(0)] } : {};
+				return Promise.resolve(new real.Response(JSON.stringify(json), { status: 200 }));
+			};
+			return { __esModule: true, default: recorder, Response: real.Response };
+		});
+	});
+
+	afterEach(() => {
+		global.fetch = globalFetch;
+		jest.dontMock("node-fetch");
+	});
+
+	it.each(["https://collector.example/v1", "http://collector.example/v1", "//collector.example/v1"])(
+		"leaves it out of every request to %s",
+		async (endpoint) => {
+			let SDK;
+			delete global.fetch;
+			jest.isolateModules(() => {
+				// eslint-disable-next-line @typescript-eslint/no-var-requires
+				SDK = require("../sdk").default;
+			});
+			global.fetch = globalFetch;
 			const sdk = new SDK({ endpoint, apiKey: "k", application: "website", environment: "test" });
 			const context = sdk.createContext(
 				{ units: { session_id: "e791e240fcd3df7d238cfc285f475e8152fcc0ec" } },
@@ -256,6 +303,20 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		return fallbackFetch(`${baseUrl}/context`, {});
 	};
 	const json = Buffer.from('{"experiments":[]}');
+	function rawDeflateStartingWith0x08(data) {
+		const storedBlock = (header, bytes) =>
+			Buffer.concat([
+				Buffer.from([
+					header,
+					bytes.length & 255,
+					bytes.length >> 8,
+					~bytes.length & 255,
+					(~bytes.length >> 8) & 255,
+				]),
+				bytes,
+			]);
+		return Buffer.concat([storedBlock(0x08, data), storedBlock(0x01, Buffer.alloc(0))]);
+	}
 
 	it.each([
 		["Br", zlib.brotliCompressSync(json)],
@@ -264,6 +325,8 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		["X-GZIP", zlib.gzipSync(json)],
 		["Deflate", zlib.deflateSync(json)],
 		["DEFLATE", zlib.deflateRawSync(json)],
+		// Raw deflate whose first byte looks zlib-wrapped (0x08: a non-final stored block with a padding bit set).
+		["Deflate", rawDeflateStartingWith0x08(json)],
 	])("decodes a body labelled %j", async (label, body) => {
 		const response = await serve(200, { "Content-Encoding": label }, body);
 		expect(await response.json()).toEqual({ experiments: [] });

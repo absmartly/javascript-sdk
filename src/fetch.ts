@@ -117,10 +117,12 @@ export function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule,
 						}
 						zlib.gunzip(encoded, (strictError) => done(strictError, decoded));
 					});
-				} else if ((encoded[0] & 0x0f) === 0x08) {
-					zlib.inflate(encoded, done);
 				} else {
-					zlib.inflateRaw(encoded, done);
+					// Deflate is zlib-wrapped or raw; the first byte guesses which (as node-fetch does), and the other
+					// is tried if that fails, since a raw stream can start with the same byte.
+					const [first, second] =
+						(encoded[0] & 0x0f) === 0x08 ? [zlib.inflate, zlib.inflateRaw] : [zlib.inflateRaw, zlib.inflate];
+					first(encoded, (error, decoded) => (error ? second(encoded, done) : done(null, decoded)));
 				}
 			})
 	);

@@ -30,10 +30,12 @@ function bundle(entry) {
 	});
 }
 
-Promise.all(["es/index.js", "lib/index.js"].map(bundle))
-	.then(() => console.log("es/ and lib/ bundle for the web"))
-	.catch((error) => {
-		console.error(error.message);
-		process.exitCode = 1;
+// Both builds settle before the scratch directory goes, so a failing one cannot leave the other writing into it.
+Promise.allSettled(["es/index.js", "lib/index.js"].map(bundle))
+	.then((results) => {
+		const failures = results.filter((result) => result.status === "rejected");
+		for (const { reason } of failures) console.error(reason.message);
+		if (failures.length > 0) process.exitCode = 1;
+		else console.log("es/ and lib/ bundle for the web");
 	})
 	.finally(() => fs.rmSync(outDir, { recursive: true, force: true }));
