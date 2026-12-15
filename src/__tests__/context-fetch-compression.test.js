@@ -183,7 +183,9 @@ describe("the SDK sets no Accept-Encoding of its own", () => {
 			// eslint-disable-next-line no-shadow
 			global.fetch = function fetch(url, opts) {
 				// require('internal/deps/undici/undici')
-				requests.push({ url, headers: new Headers(opts?.headers) });
+				// Node < 18 has no global Headers; node-fetch's reads the same forms.
+				const HeadersImpl = global.Headers ?? jest.requireActual("node-fetch").Headers;
+				requests.push({ url, headers: new HeadersImpl(opts?.headers) });
 				return Promise.resolve({
 					ok: true,
 					status: 200,
