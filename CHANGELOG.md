@@ -14,7 +14,9 @@
   never decoded, and a body that does not decode is passed through unchanged, as
   before. No new dependency: the SDK uses Node's built-in `zlib`, back to Node 6
   (whose zlib has no `constants` and no Brotli; a `br` body stays encoded there,
-  as with `node-fetch`).
+  as with `node-fetch`). This applies when Node loads the SDK itself; an
+  application that bundles the SDK into its own Node server bundle on Node < 18
+  keeps 1.14.1's behaviour, as the SDK cannot load `zlib` there.
 
 ### Notes
 
