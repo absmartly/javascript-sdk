@@ -183,7 +183,10 @@ describe("the SDK sets no Accept-Encoding of its own", () => {
 		"leaves it out of every request to %s",
 		async (endpoint) => {
 			const requests = [];
-			global.fetch = function recordingFetch(url, opts) {
+			// Named and shaped like Node's own fetch, so an SDK that special-cased Node's fetch would be caught too.
+			// eslint-disable-next-line no-shadow
+			global.fetch = function fetch(url, opts) {
+				// require('internal/deps/undici/undici')
 				requests.push({ url, headers: opts?.headers ?? {} });
 				return Promise.resolve({
 					ok: true,
