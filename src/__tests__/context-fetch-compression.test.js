@@ -73,7 +73,10 @@ describe.each([
 				// swaps in one that trusts the fixture certificate, then restores it.
 				await globalFetch("data:,");
 				savedDispatcher = nodeGlobal()[dispatcherKey];
-				nodeGlobal()[dispatcherKey] = new savedDispatcher.constructor({ connect: { ca: tlsOptions.cert } });
+				// Node 18.0's fetch does not expose its dispatcher, so this lane cannot trust the fixture there.
+				if (savedDispatcher) {
+					nodeGlobal()[dispatcherKey] = new savedDispatcher.constructor({ connect: { ca: tlsOptions.cert } });
+				}
 			}
 			if (hideGlobalFetch) delete global.fetch;
 			jest.isolateModules(() => {
@@ -124,6 +127,12 @@ describe.each([
 		});
 
 		it("loads the context on create and refresh with the coding the fetch itself offered", async () => {
+			if (scheme === "https" && !savedDispatcher) {
+				// Only Node 18.0 to 18.4 lack the dispatcher symbol; anywhere newer this lane must run.
+				const [major, minor] = process.versions.node.split(".").map(Number);
+				expect(major === 18 && minor < 5).toBe(true);
+				return;
+			}
 			const sdk = new SDK({ endpoint: baseUrl, apiKey: "k", application: "website", environment: "test" });
 			contextResponse = { experiments: [experiment(0)] };
 			const context = sdk.createContext(
