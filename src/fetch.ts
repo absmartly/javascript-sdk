@@ -60,7 +60,7 @@ export function nodeZlib(nodeProcess: object, commonJsModule: Record<string, unk
 	if (typeof getBuiltinModule === "function") {
 		return getBuiltinModule.call(nodeProcess, "zlib") as Zlib;
 	}
-	const load = commonJsModule?.[["req", "uire"].join("")];
+	const load = commonJsModule?.require;
 	if (typeof load === "function") {
 		try {
 			return load.call(commonJsModule, "zlib") as Zlib;
