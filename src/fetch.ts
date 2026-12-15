@@ -21,13 +21,11 @@ function getFetchImplementation() {
 	if (globalObj !== undefined) {
 		const globalFetch = (globalObj as { fetch?: typeof fetch }).fetch;
 		if (globalFetch) {
-			decodesBrotli = hasNodeBrotli() && isNodeBuiltinFetch(globalFetch) && builtinFetchIgnoresCodingCase();
 			return globalFetch.bind(globalObj);
 		}
-		const zlib = hasNodeBrotli()
+		const zlib = isNode()
 			? nodeZlib(process, typeof module !== "undefined" ? (module as unknown as Record<string, unknown>) : undefined)
 			: undefined;
-		decodesBrotli = zlib !== undefined;
 		return function (url: string, opts: Record<string, unknown>) {
 			return import("node-fetch").then((fetchNode) =>
 				fetchNode
@@ -44,32 +42,10 @@ function getFetchImplementation() {
 	return undefined;
 }
 
-// Whether the client may ask the picked fetch for br on the context GET.
-/** @internal */
-export let decodesBrotli = false;
-
-// Bun and Deno report a Node version too, but their fetch and node-fetch shims decode content-codings themselves.
-function hasNodeBrotli() {
-	if (typeof process === "undefined" || !process.versions?.node || !process.versions.brotli) return false;
+// Bun and Deno report a Node version too, but their node-fetch shims decode content-codings themselves.
+function isNode() {
+	if (typeof process === "undefined" || !process.versions?.node) return false;
 	return !process.versions.bun && !(typeof globalThis !== "undefined" && "Deno" in globalThis);
-}
-
-// Node's own fetch is a function named `fetch` whose source loads Node's bundled undici: `lazyUndici()` on
-// Node 18, `require('internal/deps/undici/undici')` from Node 20. Application code cannot require Node's
-// `internal/` modules, so a polyfill, a wrapper (even one named after undici) or a native fetch does not match.
-function isNodeBuiltinFetch(f: (...args: never[]) => unknown) {
-	if (f.name !== "fetch") return false;
-	const source = Function.prototype.toString.call(f);
-	return /\blazyUndici\(\)\.fetch\(/.test(source) || source.indexOf("'internal/deps/undici/undici'") !== -1;
-}
-
-// Node's own fetch matches content-codings case-insensitively (RFC 9110) from the undici it bundles in Node 18.17,
-// 20.1 and 21 (undici 5.22). Older ones leave a `Br` or `GZIP` body encoded, so the SDK does not ask them for br.
-function builtinFetchIgnoresCodingCase() {
-	const [major, minor] = String(process.versions.node)
-		.split(".")
-		.map((part) => parseInt(part, 10));
-	return major >= 21 || (major === 20 && minor >= 1) || (major === 18 && minor >= 17);
 }
 
 type Zlib = typeof import("zlib");
@@ -107,6 +83,7 @@ function decodeIgnoringCodingCase(zlib: Zlib, fetchNode: NodeFetchModule, respon
 	if (
 		label === coding ||
 		decodedByNodeFetch.indexOf(coding) === -1 ||
+		(coding === "br" && typeof zlib.brotliDecompress !== "function") ||
 		response.status === 204 ||
 		response.status === 304
 	) {

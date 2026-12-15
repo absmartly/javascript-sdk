@@ -1,4 +1,4 @@
-import fetch, { decodesBrotli } from "./fetch"; // eslint-disable-line no-shadow
+import fetch from "./fetch"; // eslint-disable-line no-shadow
 // eslint-disable-next-line no-shadow
 import { AbortController } from "./abort";
 // eslint-disable-next-line no-shadow
@@ -180,10 +180,6 @@ export default class Client {
 		}
 
 		const controller = new AbortController();
-		// The context GET (create and refresh) asks for br over http too, which Node's own fetch advertises only
-		// over https; only with a fetch known to decode it (see decodesBrotli), otherwise the runtime chooses.
-		const acceptEncoding =
-			decodesBrotli && options.method === "GET" && options.path === "/context" ? "br, gzip" : undefined;
 
 		const tryOnce = () => {
 			const opts: Record<string, unknown> = {
@@ -202,10 +198,6 @@ export default class Client {
 					"X-Application": this._opts.application.name,
 					"X-Application-Version": applicationVersionHeader(this._opts.application.version),
 				};
-
-				if (acceptEncoding !== undefined) {
-					(opts.headers as Record<string, unknown>)["Accept-Encoding"] = acceptEncoding;
-				}
 			}
 
 			return fetch(url, opts).then((response: FetchResponse) => {

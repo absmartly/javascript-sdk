@@ -1,83 +1,87 @@
+import fs from "fs";
 import http from "http";
+import https from "https";
+import path from "path";
 import zlib from "zlib";
 
-// Hermetic: a real local HTTP server (plain http, like the cross-SDK context
-// server) that negotiates the GET /context body encoding from the SDK's own
-// Accept-Encoding, preferring br > gzip > identity, and records what it served.
-// The global-fetch lane runs only where the SDK asks the host's own fetch for br; elsewhere (Node 16, 18.0 to
-// 18.16, 19 to 20.0) it is skipped and the fallback lane still runs.
-let hostFetchDecodesBrotli = false;
-jest.isolateModules(() => {
-	// eslint-disable-next-line @typescript-eslint/no-var-requires
-	hostFetchDecodesBrotli = typeof global.fetch === "function" && require("../fetch").decodesBrotli;
+// The SDK adds no Accept-Encoding of its own: the fetch it uses chooses (owner decision 2026-12-15). Node's own fetch
+// (undici) offers br only over https (https://github.com/nodejs/undici/issues/6395), and an application-provided
+// fetch may not decode br. A real local server negotiates br > gzip > identity from what the request offers.
+const tls = path.join(__dirname, "fixtures", "tls");
+const tlsOptions = {
+	key: fs.readFileSync(path.join(tls, "localhost-key.pem")),
+	cert: fs.readFileSync(path.join(tls, "localhost-cert.pem")),
+};
+
+const experiment = (fullOnVariant) => ({
+	id: 1,
+	name: "exp_test_ab",
+	iteration: 1,
+	unitType: "session_id",
+	seedHi: 3603515,
+	seedLo: 233373850,
+	split: [0.5, 0.5],
+	trafficSeedHi: 449867249,
+	trafficSeedLo: 455443629,
+	trafficSplit: [0, 1],
+	fullOnVariant,
+	applications: [{ name: "website" }],
+	variants: [
+		{ name: "A", config: null },
+		{ name: "B", config: null },
+	],
+	audience: "",
+	audienceStrict: false,
 });
 
-// Anchors that skip to the Node versions whose own fetch reads any label case, so the lane cannot skip itself
-// on them if the SDK ever stops recognising Node's fetch.
-it("asks the host's own fetch for br on Node 18.17+, 20.1+ and 21+", () => {
-	const [major, minor] = process.versions.node.split(".").map(Number);
-	const capable = major >= 21 || (major === 20 && minor >= 1) || (major === 18 && minor >= 17);
-	expect(hostFetchDecodesBrotli).toBe(typeof global.fetch === "function" && capable);
-});
+const offers = (header, coding) =>
+	(header || "")
+		.split(",")
+		.map((part) => part.split(";").map((p) => p.trim()))
+		.some(([listed, ...params]) => listed.toLowerCase() === coding && !params.some((p) => /^q=0(\.0*)?$/.test(p)));
+
+const hasGlobalFetch = typeof global.fetch === "function";
+const dispatcherKey = Symbol.for("undici.globalDispatcher.1");
+// Node's own global object, where its fetch keeps the dispatcher (Jest's sandbox global is a different one).
+// Node 18's fetch is an async function, so step from AsyncFunction.prototype to that realm's Function.prototype.
+const nodeGlobal = () => {
+	const proto = Object.getPrototypeOf(global.fetch);
+	const functionPrototype = proto.constructor.name === "Function" ? proto : Object.getPrototypeOf(proto);
+	return functionPrototype.constructor("return globalThis")();
+};
 
 describe.each([
-	["global fetch", false, hostFetchDecodesBrotli ? describe : describe.skip],
-	["node-fetch fallback", true, describe],
-])("context fetch compression over plain http (Node, %s)", (_, hideGlobalFetch, lane) =>
+	["Node's own fetch over https", "https", false, hasGlobalFetch ? describe : describe.skip],
+	["Node's own fetch over http", "http", false, hasGlobalFetch ? describe : describe.skip],
+	["node-fetch fallback over http", "http", true, describe],
+])("context fetch compression (%s)", (_, scheme, hideGlobalFetch, lane) =>
 	lane("", () => {
 		let SDK;
-		let decodesBrotli;
 		let globalFetch;
+		let savedDispatcher;
 		// Installed after the SDK loaded without a global fetch: the fallback must never call it.
 		const sentinelFetch = jest.fn(() => Promise.reject(new Error("the node-fetch fallback used the global fetch")));
-		let label = (coding) => coding;
 		let server;
 		let baseUrl;
 		const fetches = [];
 		let contextResponse;
-		let allowed;
 
-		const experiment = (fullOnVariant) => ({
-			id: 1,
-			name: "exp_test_ab",
-			iteration: 1,
-			unitType: "session_id",
-			seedHi: 3603515,
-			seedLo: 233373850,
-			split: [0.5, 0.5],
-			trafficSeedHi: 449867249,
-			trafficSeedLo: 455443629,
-			trafficSplit: [0, 1],
-			fullOnVariant,
-			applications: [{ name: "website" }],
-			variants: [
-				{ name: "A", config: null },
-				{ name: "B", config: null },
-			],
-			audience: "",
-			audienceStrict: false,
-		});
-
-		const advertised = (header, coding) =>
-			(header || "")
-				.split(",")
-				.map((part) => part.split(";").map((p) => p.trim()))
-				.some(
-					([listed, ...params]) =>
-						listed.toLowerCase() === coding && !params.some((p) => /^q=0(\.0*)?$/.test(p))
-				);
-
-		beforeAll((done) => {
+		beforeAll(async () => {
 			globalFetch = global.fetch;
+			if (scheme === "https") {
+				// Node's own fetch keeps its dispatcher (an undici Agent) on a global symbol once it has run; this lane
+				// swaps in one that trusts the fixture certificate, then restores it.
+				await globalFetch("data:,");
+				savedDispatcher = nodeGlobal()[dispatcherKey];
+				nodeGlobal()[dispatcherKey] = new savedDispatcher.constructor({ connect: { ca: tlsOptions.cert } });
+			}
 			if (hideGlobalFetch) delete global.fetch;
 			jest.isolateModules(() => {
 				// eslint-disable-next-line @typescript-eslint/no-var-requires
 				SDK = require("../sdk").default;
-				// eslint-disable-next-line @typescript-eslint/no-var-requires
-				decodesBrotli = require("../fetch").decodesBrotli;
 			});
 			if (hideGlobalFetch) global.fetch = sentinelFetch;
-			server = http.createServer((req, res) => {
+			const handler = (req, res) => {
 				req.resume();
 				req.on("end", () => {
 					res.setHeader("Content-Type", "application/json");
@@ -86,25 +90,21 @@ describe.each([
 						return;
 					}
 					const accept = req.headers["accept-encoding"];
-					const served = allowed.find((coding) => coding === "identity" || advertised(accept, coding));
+					const served = ["br", "gzip", "identity"].find((c) => c === "identity" || offers(accept, c));
 					let body = Buffer.from(JSON.stringify(contextResponse));
 					if (served === "br") body = zlib.brotliCompressSync(body);
 					if (served === "gzip") body = zlib.gzipSync(body);
-					if (served !== "identity") res.setHeader("Content-Encoding", label(served));
+					if (served !== "identity") res.setHeader("Content-Encoding", served);
 					res.setHeader("Vary", "Accept-Encoding");
 					fetches.push({ accept, served, userAgent: req.headers["user-agent"] });
 					res.end(body);
 				});
+			};
+			server = scheme === "https" ? https.createServer(tlsOptions, handler) : http.createServer(handler);
+			await new Promise((resolve) => {
+				server.listen(0, "127.0.0.1", resolve);
 			});
-			server.listen(0, "127.0.0.1", () => {
-				baseUrl = `http://127.0.0.1:${server.address().port}`;
-				done();
-			});
-		});
-
-		beforeEach(() => {
-			fetches.length = 0;
-			label = (coding) => coding;
+			baseUrl = `${scheme}://127.0.0.1:${server.address().port}`;
 		});
 
 		afterEach(() => {
@@ -113,93 +113,38 @@ describe.each([
 				expect(String(userAgent).startsWith("node-fetch/")).toBe(hideGlobalFetch);
 			}
 			expect(sentinelFetch).not.toHaveBeenCalled();
+			fetches.length = 0;
 		});
 
 		afterAll((done) => {
 			global.fetch = globalFetch;
+			if (savedDispatcher) nodeGlobal()[dispatcherKey] = savedDispatcher;
 			server.close(done);
 			server.closeIdleConnections?.();
 		});
 
-		const createAndRefresh = async (requestOptions) => {
+		it("loads the context on create and refresh with the coding the fetch itself offered", async () => {
 			const sdk = new SDK({ endpoint: baseUrl, apiKey: "k", application: "website", environment: "test" });
 			contextResponse = { experiments: [experiment(0)] };
 			const context = sdk.createContext(
 				{ units: { session_id: "e791e240fcd3df7d238cfc285f475e8152fcc0ec" } },
-				{ publishDelay: -1, refreshPeriod: 0 },
-				requestOptions
+				{ publishDelay: -1, refreshPeriod: 0 }
 			);
 			await context.ready();
-			const created = context.peek("exp_test_ab");
+			expect(context.isFailed()).toBe(false);
+			expect(context.peek("exp_test_ab")).toBe(1);
 
 			contextResponse = { experiments: [experiment(2)] };
-			await context.refresh(requestOptions);
-			return { context, created, refreshed: context.peek("exp_test_ab") };
-		};
+			await context.refresh();
+			expect(context.peek("exp_test_ab")).toBe(2);
 
-		it("advertises br on create and refresh and decodes the br bodies", async () => {
-			allowed = ["br", "gzip", "identity"];
-			const { context, created, refreshed } = await createAndRefresh();
-
-			expect(context.isFailed()).toBe(false);
-			expect(fetches.map((f) => f.served)).toEqual(["br", "br"]);
-			expect(decodesBrotli).toBe(true);
+			// br over https from Node's own fetch; gzip over http, and from node-fetch (whose default is gzip,deflate).
+			const expected = scheme === "https" && !hideGlobalFetch ? "br" : "gzip";
+			expect(fetches.map((f) => f.served)).toEqual([expected, expected]);
 			for (const { accept } of fetches) {
-				expect(advertised(accept, "br")).toBe(true);
-				expect(advertised(accept, "gzip")).toBe(true);
+				expect(accept).not.toMatch(/^br, gzip$/);
+				expect(offers(accept, "br")).toBe(expected === "br");
 			}
-			expect(created).toBe(1);
-			expect(refreshed).toBe(2);
-		});
-
-		it("advertises br when create and refresh pass their own request options", async () => {
-			allowed = ["br", "gzip", "identity"];
-			const { context, created, refreshed } = await createAndRefresh({
-				signal: new AbortController().signal,
-				timeout: 5000,
-			});
-
-			expect(context.isFailed()).toBe(false);
-			expect(fetches.map((f) => f.served)).toEqual(["br", "br"]);
-			expect(created).toBe(1);
-			expect(refreshed).toBe(2);
-		});
-
-		// Content-codings are case-insensitive (RFC 9110): a proxy may relabel `br` as `Br` or `gzip` as `GZIP`.
-		it.each([
-			["br", "Br"],
-			["br", "BR"],
-			["gzip", "GZIP"],
-			["gzip", "Gzip"],
-		])("decodes a %s body labelled %s on create and refresh", async (coding, spelled) => {
-			allowed = [coding, "identity"];
-			label = () => spelled;
-			const { context, created, refreshed } = await createAndRefresh();
-
-			expect(context.isFailed()).toBe(false);
-			expect(fetches.map((f) => f.served)).toEqual([coding, coding]);
-			expect(created).toBe(1);
-			expect(refreshed).toBe(2);
-		});
-
-		it("advertises gzip on create and refresh and decodes the gzip bodies", async () => {
-			allowed = ["gzip", "identity"];
-			const { context, created, refreshed } = await createAndRefresh();
-
-			expect(context.isFailed()).toBe(false);
-			expect(fetches.map((f) => f.served)).toEqual(["gzip", "gzip"]);
-			expect(created).toBe(1);
-			expect(refreshed).toBe(2);
-		});
-
-		it("still loads a response without Content-Encoding", async () => {
-			allowed = ["identity"];
-			const { context, created, refreshed } = await createAndRefresh();
-
-			expect(context.isFailed()).toBe(false);
-			expect(fetches.map((f) => f.served)).toEqual(["identity", "identity"]);
-			expect(created).toBe(1);
-			expect(refreshed).toBe(2);
 		});
 	})
 );
@@ -323,28 +268,34 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 		["GZIP", "gunzip", () => zlib.gzipSync(json)],
 		["Deflate", "inflate", () => zlib.deflateSync(json)],
 		["Deflate", "inflateRaw", () => zlib.deflateRawSync(json)],
-	])("resolves a %s reply cancelled during %s, as 1.14.1 does", async (label, decoder, encode) => {
-		const controller = new AbortController();
-		const real = zlib[decoder];
-		const spy = jest.spyOn(zlib, decoder).mockImplementation((input, ...rest) => {
-			const callback = rest.pop();
-			return real(input, ...rest, (...result) => {
-				controller.abort();
-				callback(...result);
+	])(
+		"resolves a %s reply cancelled during %s (same cancellation timing as 1.14.1)",
+		async (label, decoder, encode) => {
+			const controller = new AbortController();
+			const real = zlib[decoder];
+			const spy = jest.spyOn(zlib, decoder).mockImplementation((input, ...rest) => {
+				const callback = rest.pop();
+				return real(input, ...rest, (...result) => {
+					controller.abort();
+					callback(...result);
+				});
 			});
-		});
-		try {
-			reply = (res) => {
-				res.writeHead(200, { "Content-Encoding": label });
-				res.end(encode());
-			};
-			const response = await fallbackFetch(`${baseUrl}/context`, { method: "PUT", signal: controller.signal });
-			expect(controller.signal.aborted).toBe(true);
-			expect(await response.json()).toEqual({ experiments: [] });
-		} finally {
-			spy.mockRestore();
+			try {
+				reply = (res) => {
+					res.writeHead(200, { "Content-Encoding": label });
+					res.end(encode());
+				};
+				const response = await fallbackFetch(`${baseUrl}/context`, {
+					method: "PUT",
+					signal: controller.signal,
+				});
+				expect(controller.signal.aborted).toBe(true);
+				expect(await response.json()).toEqual({ experiments: [] });
+			} finally {
+				spy.mockRestore();
+			}
 		}
-	});
+	);
 
 	it("still rejects with node-fetch's AbortError when cancelled before a Br reply has arrived", async () => {
 		const controller = new AbortController();
@@ -357,6 +308,61 @@ describe("node-fetch fallback: content-coding labels in any case", () => {
 			name: "AbortError",
 			message: "The user aborted a request.",
 		});
+	});
+
+	// Loads a fresh fallback with process.versions overrides (undefined removes a key) or extra globals.
+	const fallbackWith = (versions, globals = {}) => {
+		const saved = Object.keys(versions).map((key) => [key, Object.getOwnPropertyDescriptor(process.versions, key)]);
+		for (const [key, value] of Object.entries(versions)) {
+			Object.defineProperty(process.versions, key, { value, configurable: true, enumerable: true });
+		}
+		Object.assign(global, globals);
+		delete global.fetch;
+		try {
+			let loaded;
+			jest.isolateModules(() => {
+				// eslint-disable-next-line @typescript-eslint/no-var-requires
+				loaded = require("../fetch").default;
+			});
+			return loaded;
+		} finally {
+			global.fetch = globalFetch;
+			for (const key of Object.keys(globals)) delete global[key];
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(process.versions, key, descriptor);
+				else delete process.versions[key];
+			}
+		}
+	};
+
+	it.each([
+		["Bun", { bun: "1.4.0" }, {}],
+		["Deno", {}, { Deno: {} }],
+	])("leaves a mixed-case label to %s's own node-fetch shim", async (_, versions, globals) => {
+		const shimFetch = fallbackWith(versions, globals);
+		const brotliDecompress = jest.spyOn(zlib, "brotliDecompress");
+		try {
+			reply = (res) => {
+				res.writeHead(200, { "Content-Encoding": "Br" });
+				res.end(zlib.brotliCompressSync(json));
+			};
+			await (await shimFetch(`${baseUrl}/context`, {})).buffer();
+			expect(brotliDecompress).not.toHaveBeenCalled();
+		} finally {
+			brotliDecompress.mockRestore();
+		}
+	});
+
+	it("leaves a Br body encoded on a Node whose zlib has no Brotli, as node-fetch does", async () => {
+		const brotliDecompress = Object.getOwnPropertyDescriptor(zlib, "brotliDecompress");
+		Object.defineProperty(zlib, "brotliDecompress", { value: undefined, configurable: true, writable: true });
+		try {
+			const encoded = zlib.brotliCompressSync(json);
+			const response = await serve(200, { "Content-Encoding": "Br" }, encoded);
+			expect(await response.buffer()).toEqual(encoded);
+		} finally {
+			Object.defineProperty(zlib, "brotliDecompress", brotliDecompress);
+		}
 	});
 
 	it.each(["HEAD", "head"])("does not try to decode a %s response, as node-fetch does not", async (method) => {

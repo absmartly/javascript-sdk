@@ -465,6 +465,24 @@ await context.ready();
 clearTimeout(timeoutId);
 ```
 
+### HTTP Response Compression
+
+The SDK does not set `Accept-Encoding` on its requests. The fetch it uses decides which compressed encodings to accept
+and decodes the response:
+
+- **Browsers, web workers and React Native** offer what the platform supports (current browsers offer `br`, `gzip`
+  and `deflate`).
+- **Node.js 18 and later, using Node's built-in fetch (Undici)**, offers Brotli (`br`) only over HTTPS. Over plain
+  HTTP it offers `gzip` and `deflate`. This is Undici's default: see
+  [nodejs/undici#6395](https://github.com/nodejs/undici/issues/6395). Use an `https://` endpoint, as in production,
+  to receive Brotli.
+- **Node.js before 18** uses the bundled `node-fetch`, which offers `gzip` and `deflate`.
+- **A fetch your application installs or wraps** keeps its own behaviour.
+
+The SDK does not add `br` itself because an application-provided fetch may not be able to decode Brotli. Responses
+without compression always work. Encoding names are case-insensitive: a response a proxy labels `Br` or `GZIP` is
+decoded by the bundled `node-fetch` and by Node's built-in fetch from Node 18.17 and 20.1.
+
 ## Node.js Usage
 
 ### Express.js Middleware Example

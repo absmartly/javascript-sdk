@@ -2,37 +2,28 @@
 
 ## 1.14.2 (unreleased)
 
-### Changed
-
-- On Node, the context fetch (`GET /context`, on create and on every refresh)
-  now sends `Accept-Encoding: br, gzip` and decodes a br or gzip body, over http
-  as well as https. Before, Node's own fetch advertised br only over https and
-  the bundled `node-fetch` fallback (Node < 18) never did, so a plain-http
-  endpoint or an older Node received gzip, which is larger than br for the same
-  context. A response without `Content-Encoding` loads as before.
-- Who is affected: Node users (server-side rendering, Node workers) on an http
-  endpoint or on Node < 18. The header is set only when the SDK uses a fetch
-  known to decode br: Node's own fetch on Node 18.17+, 20.1+ or 21+, or the
-  bundled `node-fetch` (Node < 18). A global fetch your application installed or
-  wrapped (on any Node), Node 18.0 to 18.16 and 19 to 20.0 (whose own fetch
-  cannot read a `Br` or `GZIP` label), an application that bundles the SDK into
-  its own Node server bundle on Node before 20.16 or 22.3 (the SDK cannot load
-  `zlib` there), a Node build without Brotli, Bun, Deno, browsers, web workers
-  and React Native keep choosing their own `Accept-Encoding`. `auth: false`
-  requests still send no headers. No new dependency: both fetches decode with
-  Node's built-in `zlib`.
-
 ### Fixed
 
 - Content-coding names are case-insensitive (RFC 9110). The bundled `node-fetch`
-  fallback decoded only the exact lowercase labels, so a context or publish
-  response a proxy labelled `Br`, `GZIP` or `Deflate` failed (the context did
-  not load; a publish retried and ended in a `RetryError`), and an error
-  response so labelled surfaced its compressed bytes as the error message. The
-  SDK now decodes those bodies, keeping the response status, headers and url, so
-  they load and errors read as the server's text. A `HEAD` response is never
-  decoded, and a body that does not decode is passed through unchanged, as
-  before.
+  fallback (Node < 18) decoded only the exact lowercase labels, so a context or
+  publish response a proxy labelled `Br`, `GZIP` or `Deflate` failed (the
+  context did not load; a publish retried and ended in a `RetryError`), and an
+  error response so labelled surfaced its compressed bytes as the error message.
+  The SDK now decodes those bodies, keeping the response status, headers and
+  url, so they load and errors read as the server's text. A `HEAD` response is
+  never decoded, and a body that does not decode is passed through unchanged, as
+  before. No new dependency: the SDK uses Node's built-in `zlib`.
+
+### Notes
+
+- Brotli is used over HTTPS only (owner decision, 2026-12-15). The SDK still
+  sets no `Accept-Encoding`, so the fetch it uses decides. On Node 18 and later,
+  Node's built-in fetch (Undici) offers `br` only over HTTPS
+  ([nodejs/undici#6395](https://github.com/nodejs/undici/issues/6395)); over
+  plain HTTP it offers `gzip` and `deflate`. The SDK does not add `br` itself
+  because an application-provided fetch may not decode Brotli. Browsers and
+  application-provided fetches are unchanged. See [HTTP Response
+  Compression](README.md#http-response-compression).
 
 ## 1.14.1
 
