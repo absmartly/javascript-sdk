@@ -142,3 +142,27 @@ describe("fetch implementation resolver", () => {
 		expect(typeof fetchImpl).toBe("function");
 	});
 });
+
+describe("fetch implementation resolver: zlib for the node-fetch fallback", () => {
+	it("loads no zlib where neither process.getBuiltinModule nor a CommonJS require exists", () => {
+		let nodeZlib;
+		jest.isolateModules(() => {
+			// eslint-disable-next-line @typescript-eslint/no-var-requires
+			nodeZlib = require("../fetch").nodeZlib;
+		});
+		expect(nodeZlib({}, undefined)).toBeUndefined();
+		expect(nodeZlib({}, {})).toBeUndefined();
+		expect(
+			nodeZlib(
+				{},
+				{
+					require: () => {
+						throw new Error("Cannot find module 'zlib'");
+					},
+				}
+			)
+		).toBeUndefined();
+		expect(nodeZlib({}, module).gunzipSync).toEqual(expect.any(Function));
+		expect(nodeZlib({ getBuiltinModule: () => "builtin" }, undefined)).toBe("builtin");
+	});
+});

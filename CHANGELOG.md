@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.14.2 (unreleased)
+
+### Fixed
+
+- Content-coding names are case-insensitive (RFC 9110). The bundled `node-fetch`
+  fallback (Node < 18) decoded only the exact lowercase labels, so a context or
+  publish response a proxy labelled `Br`, `GZIP` or `Deflate` failed (the
+  context did not load; a publish retried and ended in a `RetryError`), and an
+  error response so labelled surfaced its compressed bytes as the error message.
+  The SDK now decodes those bodies, keeping the response status, headers and
+  url, so they load and errors read as the server's text. A `HEAD` response is
+  never decoded, and a body that does not decode is passed through unchanged, as
+  before. No new dependency: the SDK uses Node's built-in `zlib`, back to Node 6
+  (whose zlib has no `constants` and no Brotli; a `br` body stays encoded there,
+  as with `node-fetch`). This applies when Node loads the SDK itself; an
+  application that bundles the SDK into its own Node server bundle on Node < 18
+  keeps 1.14.1's behaviour, as the SDK cannot load `zlib` there.
+
+### Notes
+
+- Brotli is used over HTTPS only (owner decision, 2026-12-15). The SDK still
+  sets no `Accept-Encoding`, so the fetch it uses decides. On Node 18 and later,
+  Node's built-in fetch (Undici) offers `br` only over HTTPS
+  ([nodejs/undici#6395](https://github.com/nodejs/undici/issues/6395)); over
+  plain HTTP it offers `gzip` and `deflate`. The SDK does not add `br` itself
+  because an application-provided fetch may not decode Brotli. Browsers and
+  application-provided fetches are unchanged. See [HTTP Response
+  Compression](README.md#http-response-compression).
+
 ## 1.14.1
 
 1.14.0 was tagged but never published to npm, so 1.14.1 is the first npm release
