@@ -154,6 +154,25 @@ it("bounds attempts when the endpoint rejects even single events", async () => {
 	expect(context.pending()).toBe(64);
 });
 
+it("retains a goal when its serializer cancels the publish before fetch", async () => {
+	const controller = new SDKAbortController();
+	const context = await makeContext();
+	context.track("a", {
+		cart: {
+			toJSON() {
+				controller.abort();
+				return [1];
+			},
+		},
+	});
+	await expect(context.publish({ signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+	expect(transport).not.toHaveBeenCalled();
+	expect(context.pending()).toBe(1);
+	await context.publish();
+	expect(names()).toEqual([["a"]]);
+	expect(context.pending()).toBe(0);
+});
+
 it("stops before the next chunk if an observer cancels the publish", async () => {
 	const controller = new SDKAbortController();
 	const context = await makeContext(undefined, (_, eventName) => {

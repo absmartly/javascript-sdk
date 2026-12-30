@@ -183,6 +183,7 @@ export default class Client {
 		const publishing = options.method === "PUT" && options.path === "/context" && options.body !== undefined;
 		if (publishing && options.signal?.aborted) return Promise.reject(new AbortError());
 		const payload = publishing ? JSON.stringify(options.body) : undefined;
+		if (publishing && options.signal?.aborted) return Promise.reject(new AbortError());
 		const bytes = payload === undefined ? 0 : publishBytes(payload);
 		if (publishing && exceedsPublishLimit(bytes)) {
 			return Promise.reject(tooLarge("Publish request exceeds the SDK size limit", true));
