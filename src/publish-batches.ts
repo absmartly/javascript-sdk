@@ -46,7 +46,17 @@ export function publishBatches(
 	let envelopeBytes = 0;
 	let attributes = request.attributes;
 	const wireGoals = snapshot ? goals.slice() : goals;
+	const goalBytes: number[] = [];
 	if (total > 1) {
+		if (snapshot) {
+			for (let i = 0; i < goals.length; i++) {
+				if (goals[i].properties) {
+					const json = JSON.stringify(goals[i]);
+					wireGoals[i] = JSON.parse(json);
+					goalBytes[i] = publishBytes(json);
+				}
+			}
+		}
 		const envelope = { ...request, goals: undefined, exposures: undefined };
 		const json = JSON.stringify(envelope);
 		envelopeBytes = publishBytes(json);
@@ -62,7 +72,7 @@ export function publishBatches(
 	const previousExposures = deferred.exposures;
 	const previousGoals = deferred.goals;
 	const count = previousExposures + previousGoals;
-	const reserve = deferred.priority && count > 0 && count < total;
+	const reserve = deferred.priority && count > 0;
 	deferred.priority = false;
 	let startRetry = count ? (deferred.skip || 0) % count : 0;
 	if (reserve) {
@@ -110,12 +120,10 @@ export function publishBatches(
 			},
 			(error) => {
 				if (error?.status !== 413) throw error;
-				if (!error.local) {
-					remoteFailure = error;
-					if (!retrying) {
-						deferred.goalsFirst = start < exposures.length;
-						if (count) deferred.priority = true;
-					}
+				if (!error.local) remoteFailure = error;
+				if (!retrying) {
+					deferred.goalsFirst = start < exposures.length;
+					if (count) deferred.priority = true;
 				}
 				if (end - start > 1) {
 					const mid = start + Math.ceil((end - start) / 2);
@@ -141,10 +149,9 @@ export function publishBatches(
 				const exposure = end < exposures.length;
 				const index = end - exposures.length;
 				const item = exposure ? exposures[end] : wireGoals[index];
-				const json = JSON.stringify(item);
-				if (snapshot && !exposure && wireGoals[index].properties) wireGoals[index] = JSON.parse(json);
+				const itemBytes = (!exposure && goalBytes[index]) || publishBytes(JSON.stringify(item));
 				const prefix = end === start || end === exposures.length ? (exposure ? ',"exposures":[]' : ',"goals":[]') : ",";
-				bytes += prefix.length + publishBytes(json);
+				bytes += prefix.length + itemBytes;
 				if (end > start && bytes > TARGET_BYTES) break;
 			}
 			end++;

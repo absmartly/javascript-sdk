@@ -1839,6 +1839,17 @@ export default class Context {
 			return undefined;
 		};
 
+		let resolveFlush!: (result: Error | undefined) => void;
+		let rejectFlush!: (error: unknown) => void;
+		const flush = new Promise<Error | undefined>((resolve, reject) => {
+			resolveFlush = resolve;
+			rejectFlush = reject;
+		});
+		this._flushPromise = flush;
+		const settle = (result: Error | undefined) => {
+			this._flushPromise = undefined;
+			resolveFlush(result);
+		};
 		let publishResult: Promise<void>;
 		try {
 			// `Promise.resolve(...)` normalizes the extension point: a custom
@@ -1861,13 +1872,13 @@ export default class Context {
 							},
 							this._deferredPublish,
 							this._sdk.getClient().publish === Client.prototype.publish &&
+								this._sdk.getClient().put === Client.prototype.put &&
 								this._sdk.getClient().request === Client.prototype.request
 					  )
 					: Promise.resolve(send(request));
 		} catch (e) {
-			const result = onFailure(e);
-			this._flushPromise = undefined;
-			return Promise.resolve(result);
+			settle(onFailure(e));
+			return flush;
 		}
 
 		// Neither `onSuccess` nor `onFailure` throws (both isolate observer
@@ -1876,18 +1887,12 @@ export default class Context {
 		// form defensively, so a flush can never get stuck referencing a settled
 		// promise. `.finally()` is avoided (not part of the ES6 Promise contract
 		// the documented IE 10 target relies on a polyfill for).
-		this._flushPromise = publishResult.then(onSuccess, onFailure).then(
-			(result) => {
-				this._flushPromise = undefined;
-				return result;
-			},
-			(e) => {
-				this._flushPromise = undefined;
-				throw e;
-			}
-		);
+		publishResult.then(onSuccess, onFailure).then(settle, (e) => {
+			this._flushPromise = undefined;
+			rejectFlush(e);
+		});
 
-		return this._flushPromise;
+		return flush;
 	}
 
 	private _refresh(callback?: (error?: Error) => void, requestOptions?: ClientRequestOptions) {

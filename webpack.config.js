@@ -42,6 +42,7 @@ module.exports = function () {
 		};
 
 		config.optimization = {
+			moduleIds: "size",
 			minimize: true,
 			minimizer: [new TerserPlugin()],
 		};

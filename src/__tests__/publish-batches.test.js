@@ -1,4 +1,5 @@
 import { AbortController as SDKAbortController } from "../abort";
+import Client from "../client";
 import SDK from "../sdk";
 import { ContextPublisher } from "../publisher";
 import transport from "../fetch";
@@ -397,23 +398,25 @@ it("keeps all deferred goals behind fresh arrivals and rotates interrupted retri
 });
 
 it("retries a recovered goal behind two permanently rejected exposures", async () => {
-	const deferred = { exposures: 0, goals: 0, skip: 0 };
-	const request = { units: [{}], goals: [{ name: "recover" }] };
-	const send = jest.fn().mockRejectedValue(tooLarge("413"));
-	const accepted = jest.fn();
-	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
-	request.exposures = [{ id: 1 }, { id: 2 }];
-	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
-	send.mockImplementation(async (batch) => {
-		if (batch.exposures) throw tooLarge("413");
+	const context = await makeContext();
+	context.track("recover");
+	transport.mockResolvedValue(response(413));
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	context.treatment("first");
+	context.treatment("second");
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	const accepted = [];
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body);
+		if (batch.exposures) return response(413);
+		accepted.push(...batch.goals.map((goal) => goal.name));
+		return response(200);
 	});
 	for (let i = 0; i < 2; i++) {
-		await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
 	}
-	expect(accepted).toHaveBeenCalledTimes(1);
-	expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ goals: request.goals }), 2, 3);
-	expect(deferred.exposures).toBe(2);
-	expect(deferred.goals).toBe(0);
+	expect(accepted).toEqual(["recover"]);
+	expect(context.pending()).toBe(2);
 });
 
 it.each([1, 5])("retries a goal that recovers in round %i under continuing rejections", async (recoverAt) => {
@@ -441,25 +444,27 @@ it.each([1, 5])("retries a goal that recovers in round %i under continuing rejec
 	expect(context.pending()).toBe(12);
 });
 
-it("reaches deferred goals when rejected exposures keep arriving", async () => {
+it.each([1, 2])("retries deferred goals when rejected exposures arrive every %i publishes", async (period) => {
 	const context = await makeContext();
-	context.track("bad");
+	for (let i = 0; i < period; i++) context.track(`bad${i}`);
 	context.track("recover");
 	transport.mockResolvedValue(response(413));
-	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	for (let i = 0; i < 2 * period - 1; i++) await expect(context.publish()).rejects.toMatchObject({ status: 413 });
 	const delivered = [];
 	transport.mockImplementation(async (_, options) => {
 		const batch = JSON.parse(options.body);
-		if (batch.exposures || batch.goals.some((g) => g.name === "bad")) return response(413);
+		if (batch.exposures || batch.goals.some((g) => g.name.startsWith("bad"))) return response(413);
 		delivered.push(...batch.goals.map((g) => g.name));
 		return response(200);
 	});
-	for (let i = 0; i < 7; i++) {
-		context.treatment(`experiment-${i}`);
+	for (let i = 0; i < 12; i++) {
+		if (i % period === 0) {
+			for (let j = 0; j < period; j++) context.treatment(`experiment-${i}-${j}`);
+		}
 		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
 	}
 	expect(delivered).toEqual(["recover"]);
-	expect(context.pending()).toBe(8);
+	expect(context.pending()).toBe(12 + period);
 });
 
 it("keeps the original wire values when sizing and splitting a batch", async () => {
@@ -499,4 +504,62 @@ it("preserves original property types for custom clients", async () => {
 	context.track("b");
 	await context.finalize();
 	expect(client.publish.mock.calls[0][0].goals[0].properties.date).toBe(date);
+});
+
+it("waits for the active publish when a property finalizes during serialization", async () => {
+	const context = await makeContext();
+	let closing;
+	context.track("first", {
+		value: {
+			toJSON() {
+				if (!closing) closing = context.finalize();
+				return 5;
+			},
+		},
+	});
+	context.track("second");
+	transport.mockResolvedValue(response(401));
+	const publishing = context.publish();
+	await Promise.all([expect(publishing).rejects.toThrow("401"), expect(closing).rejects.toThrow("401")]);
+	expect(context.isFinalized()).toBe(false);
+	expect(context.pending()).toBe(2);
+	transport.mockResolvedValue(response(200));
+	await context.finalize();
+	expect(names()).toEqual([
+		["first", "second"],
+		["first", "second"],
+		["first", "second"],
+	]);
+	expect(context.isFinalized()).toBe(true);
+	expect(context.pending()).toBe(0);
+});
+
+it("captures nested goal properties in later batches before publish returns", async () => {
+	const context = await makeContext({ session: "s", user: "u" });
+	for (let i = 0; i < 4500; i++) context.track(String(i));
+	const cart = { quantity: 1 };
+	const price = jest.fn(() => cart.quantity * 5);
+	context.track("cart", { cart, price: { toJSON: price } });
+	const sent = context.publish();
+	cart.quantity = 99;
+	await sent;
+	expect(price).toHaveBeenCalledTimes(1);
+	expect(price).toHaveBeenCalledWith("price");
+	expect(bodies()[1].goals[0].properties).toEqual({ cart: { quantity: 1 }, price: 5 });
+});
+
+it("preserves original property types when a client overrides put", async () => {
+	const client = new Client({
+		endpoint: "https://example.invalid",
+		application: "test",
+		environment: "test",
+		apiKey: "test",
+	});
+	client.put = jest.fn().mockResolvedValue(undefined);
+	const context = await makeContext(undefined, undefined, undefined, client);
+	const date = new Date(123);
+	context.track("a", { date });
+	context.track("b");
+	await context.finalize();
+	expect(client.put.mock.calls[0][0].body.goals[0].properties.date).toBe(date);
 });
