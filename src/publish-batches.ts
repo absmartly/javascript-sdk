@@ -36,7 +36,7 @@ export function publishBatches(
 	request: PublishParams,
 	send: (batch: PublishParams) => Promise<unknown>,
 	accepted: (batch: PublishParams, start: number, end: number) => void,
-	deferred = { exposures: 0, goals: 0 }
+	deferred = { exposures: 0, goals: 0, skip: 0 }
 ): Promise<void> {
 	const exposures = request.exposures || [];
 	const goals = request.goals || [];
@@ -53,6 +53,7 @@ export function publishBatches(
 	let rejected = 0;
 	let remoteFailure: Error | undefined;
 	let remainingAttempts = MAX_ATTEMPTS_AFTER_413;
+	let retrying = false;
 	const previousExposures = deferred.exposures;
 	const previousGoals = deferred.goals;
 
@@ -75,6 +76,11 @@ export function publishBatches(
 			() => {
 				if (rejected) batchLimit = limit;
 				rejected = 0;
+				if (retrying) {
+					const exposureCount = Math.max(0, Math.min(end, exposures.length) - start);
+					deferred.exposures -= exposureCount;
+					deferred.goals -= end - start - exposureCount;
+				}
 				accepted(batch, start, end);
 			},
 			(error) => {
@@ -86,7 +92,8 @@ export function publishBatches(
 					return publishRange(start, mid).then(() => publishRange(mid, end));
 				}
 				failure = error;
-				if (start < exposures.length) deferred.exposures++;
+				if (retrying) deferred.skip++;
+				else if (start < exposures.length) deferred.exposures++;
 				else deferred.goals++;
 				if (!error.local && ++rejected >= MAX_CONSECUTIVE_REJECTIONS) throw error;
 				return undefined;
@@ -114,16 +121,27 @@ export function publishBatches(
 		});
 	}
 
+	function retry(start: number, end: number) {
+		if (previousExposures === exposures.length || end <= previousExposures) return next(start, end);
+		const gap = exposures.length - previousExposures;
+		if (start >= previousExposures) return next(start + gap, end + gap);
+		return next(start, previousExposures).then(() => next(exposures.length, end + gap));
+	}
+
 	const fresh = previousGoals
 		? next(previousExposures, exposures.length).then(() => next(exposures.length + previousGoals, total))
 		: next(previousExposures, total);
 	return fresh
 		.then(() => {
-			if (!previousExposures && !previousGoals) return undefined;
-			deferred.exposures = 0;
-			deferred.goals = 0;
-			if (previousExposures === exposures.length) return next(0, previousExposures + previousGoals);
-			return next(0, previousExposures).then(() => next(exposures.length, exposures.length + previousGoals));
+			const count = previousExposures + previousGoals;
+			if (!count) return undefined;
+			retrying = true;
+			const start = (deferred.skip || 0) % count;
+			deferred.skip = start;
+			return retry(start, count).then(() => {
+				deferred.skip = 0;
+				return retry(0, start);
+			});
 		})
 		.then(() => {
 			if (failure) throw failure;

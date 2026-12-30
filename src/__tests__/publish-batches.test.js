@@ -354,3 +354,32 @@ it("bounds alternating rejections and drains all deliverable goals across publis
 	await context.finalize();
 	expect(names().pop()).toEqual(Array.from({ length: 500 }, (_, i) => String(2 * i)));
 });
+
+it("keeps all deferred goals behind fresh arrivals and rotates interrupted retries", async () => {
+	const context = await makeContext();
+	const delivered = [];
+	let recovered = false;
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body).goals.map((goal) => goal.name);
+		if (
+			batch.some(
+				(goalName) => goalName.startsWith("bad") && (!recovered || goalName === "bad0" || goalName === "bad1")
+			)
+		) {
+			return response(413);
+		}
+		delivered.push(...batch);
+		return response(200);
+	});
+	for (let i = 0; i < 4; i++) {
+		context.track(`bad${i}`);
+		context.track(`good${i}`);
+	}
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	context.track("fresh");
+	recovered = true;
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	expect(delivered).toEqual(["good0", "good1", "good2", "good3", "fresh", "bad2", "bad3"]);
+	expect(context.pending()).toBe(2);
+});

@@ -264,7 +264,7 @@ export default class Context {
 	private _promise?: Promise<ContextData | void>;
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
-	private readonly _deferredPublish = { exposures: 0, goals: 0 };
+	private readonly _deferredPublish = { exposures: 0, goals: 0, skip: 0 };
 	private _flushPromise?: Promise<Error | undefined>;
 
 	constructor(sdk: SDK, options: ContextOptions, params: ContextParams, promise: ContextData | Promise<ContextData>) {
