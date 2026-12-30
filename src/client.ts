@@ -7,6 +7,7 @@ import { AbortError, RetryError, TimeoutError } from "./errors";
 import { AbortSignal as ABsmartlyAbortSignal } from "./abort-controller-shim";
 import { ContextOptions, ContextParams } from "./context";
 import { PublishParams } from "./publisher";
+import { exceedsPublishLimit, publishBytes, tooLarge } from "./publish-batches";
 import { toWellFormedString } from "./utils";
 
 export type FetchResponse = {
@@ -179,14 +180,21 @@ export default class Client {
 			);
 		}
 
+		const publishing = options.method === "PUT" && options.path === "/context" && options.body !== undefined;
+		if (publishing && options.signal?.aborted) return Promise.reject(new AbortError());
+		const payload = publishing ? JSON.stringify(options.body) : undefined;
+		const bytes = payload === undefined ? 0 : publishBytes(payload);
+		if (publishing && exceedsPublishLimit(options.body as PublishParams, bytes)) {
+			return Promise.reject(tooLarge("Publish request exceeds the SDK size limit", true));
+		}
 		const controller = new AbortController();
 
 		const tryOnce = () => {
 			const opts: Record<string, unknown> = {
 				method: options.method,
-				body: options.body !== undefined ? JSON.stringify(options.body, null, 0) : undefined,
+				body: publishing ? payload : options.body !== undefined ? JSON.stringify(options.body, null, 0) : undefined,
 				signal: controller.signal,
-				keepalive: this._opts.keepalive,
+				keepalive: this._opts.keepalive && bytes <= 65536,
 			};
 
 			if (options.auth !== false) {
@@ -202,6 +210,14 @@ export default class Client {
 
 			return fetch(url, opts).then((response: FetchResponse) => {
 				if (!response.ok) {
+					if (publishing && response.status === 413) {
+						return response
+							.text()
+							.catch(() => "")
+							.then((text) => {
+								throw tooLarge(text || response.statusText);
+							});
+					}
 					const bail = response.status >= 400 && response.status < 500;
 					return response.text().then((text: string) => {
 						const error: Error & { _bail?: boolean } = new Error(
@@ -243,7 +259,8 @@ export default class Client {
 		const tryWith: TryWithFn = (retries, timeout, tries = 0, waited = 0) => {
 			delete tryWith.timedout;
 
-			return tryOnce().catch((reason: Error & { _bail?: boolean }) => {
+			return tryOnce().catch((reason: Error & { _bail?: boolean; status?: number }) => {
+				if (reason.status === 413) throw reason;
 				console.warn(reason);
 
 				// timeout <= 0 means "no deadline": the retry budget is governed by

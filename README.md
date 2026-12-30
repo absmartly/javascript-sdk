@@ -352,6 +352,12 @@ await context.publish().then(() => {
 });
 ```
 
+The default context publisher sends large queues in sequential requests. Each request targets 9 MiB of UTF-8 JSON and at most 9,000 messages, budgeting one message per unit for each event. An individual event can use the full 10 MiB collector limit. Requests larger than 64 KiB use fetch without keepalive, so await publishing before navigating away.
+
+On HTTP 413, the SDK tries smaller batches. If a single event cannot fit, it stays pending and the publish rejects. Other events can still be delivered. Two consecutive single-event 413 responses stop the attempt. Other failures stop it immediately after transport retries. Only unconfirmed events return to the queue ahead of events tracked during the publish. An ambiguous timeout can still lead to duplicates.
+
+The queue lives in memory and can grow during prolonged failures. Correct the underlying problem and call `publish()` again. A failed `finalize()` leaves the context open. Custom publishers control their own batching.
+
 #### Finalizing
 
 The `finalize()` method will ensure all events have been published to the A/B Smartly collector, like `publish()`, and will also "seal" the context, throwing an error if any method that could generate an event is called.
@@ -407,7 +413,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `"error"`    | Context receives an error                       | Error object thrown                          |
 | `"ready"`    | Context turns ready                             | Data used to initialize the context          |
 | `"refresh"`  | `refresh()` method succeeds                     | Data used to refresh the context             |
-| `"publish"`  | `publish()` method succeeds                     | Data sent to the A/B Smartly event collector |
+| `"publish"`  | Each accepted publish request                  | Data sent to the A/B Smartly event collector |
 | `"exposure"` | `treatment()` method succeeds on first exposure | Exposure data enqueued for publishing        |
 | `"goal"`     | `track()` method succeeds                       | Goal data enqueued for publishing            |
 | `"finalize"` | `finalize()` method succeeds the first time     | undefined                                    |

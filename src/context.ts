@@ -3,6 +3,7 @@ import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
 import { insertUniqueSorted } from "./algorithm";
 import SDK, { EventLogger, EventName } from "./sdk";
+import { publishBatches } from "./publish-batches";
 import { ContextPublisher, PublishParams } from "./publisher";
 import { ContextDataProvider } from "./provider";
 import { ClientRequestOptions } from "./client";
@@ -1776,7 +1777,7 @@ export default class Context {
 		// remain pending for a later flush. `_flushPromise` tracks this in-flight
 		// attempt so concurrent callers (e.g. `finalize()`) can wait on it instead of
 		// racing the synchronous reset above.
-		const pendingCount = this._pending;
+		const delivered: boolean[] = [];
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
 
@@ -1798,14 +1799,16 @@ export default class Context {
 			// plain string) is passed through unchanged to preserve its original shape.
 			const e = this._asFailure(reason);
 
-			this._pending += pendingCount;
+			const unsentExposures = pendingExposures.filter((_, i) => !delivered[i]);
+			const unsentGoals = pendingGoals.filter((_, i) => !delivered[pendingExposures.length + i]);
+			this._pending += unsentExposures.length + unsentGoals.length;
 			// Prepend rather than append: the restored batch failed to send while
 			// this._exposures/this._goals were already accumulating newer events
 			// recorded during the in-flight publish, so appending would put the
 			// older, previously-recorded events after the newer ones — reordering
 			// exposures/goals as seen by the collector.
-			this._exposures = pendingExposures.concat(this._exposures);
-			this._goals = pendingGoals.concat(this._goals);
+			this._exposures = unsentExposures.concat(this._exposures);
+			this._goals = unsentGoals.concat(this._goals);
 
 			this._logError(e);
 
@@ -1826,7 +1829,7 @@ export default class Context {
 		// internally, and `callback()` still runs unconditionally afterward so
 		// `publish()`/`finalize()`'s own promise settles either way.
 		const onSuccess = (): undefined => {
-			this._logEvent("publish", request);
+			if (!delivered.length) this._logEvent("publish", request);
 
 			if (typeof callback === "function") {
 				callback();
@@ -1844,7 +1847,15 @@ export default class Context {
 			// publisher, or a forgotten `return`). Without normalizing, the `.then`
 			// access below would throw synchronously outside this `try`, bricking
 			// the flush before the queue could be restored or the callback invoked.
-			publishResult = Promise.resolve(this._publisher.publish(request, this._sdk, this, requestOptions));
+			const send = (batch: PublishParams) => this._publisher.publish(batch, this._sdk, this, requestOptions);
+			publishResult =
+				this._publisher.publish === ContextPublisher.prototype.publish
+					? publishBatches(request, send, (batch, start, end) => {
+							if (batch === request) return;
+							for (let i = start; i < end; i++) delivered[i] = true;
+							this._logEvent("publish", batch);
+					  })
+					: Promise.resolve(send(request));
 		} catch (e) {
 			const result = onFailure(e);
 			this._flushPromise = undefined;
