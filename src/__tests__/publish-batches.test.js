@@ -508,6 +508,20 @@ it("delivers fresh goals even if two more exposures are rejected on every publis
 	expect(context.pending()).toBe(12);
 });
 
+it("keeps original property types for unsplit publish notifications", async () => {
+	const accepted = [];
+	const context = await makeContext(undefined, (_, eventName, data) => {
+		if (eventName === "publish") accepted.push(data);
+	});
+	const date = new Date(123);
+	context.attribute("account", { date });
+	for (const goalName of ["first", "second"]) context.track(goalName, { date });
+	await context.finalize();
+	expect(accepted).toHaveLength(1);
+	expect(accepted[0].attributes[0].value.date).toBe(date);
+	expect(accepted[0].goals[1].properties.date).toBe(date);
+});
+
 it("preserves original property types for custom clients", async () => {
 	const client = { getEnvironment: () => "dev", publish: jest.fn().mockResolvedValue(undefined) };
 	const context = await makeContext(undefined, undefined, undefined, client);

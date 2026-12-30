@@ -103,7 +103,7 @@ export function publishBatches(
 					deferred.exposures -= exposureCount;
 					deferred.goals -= end - start - exposureCount;
 				}
-				accepted(batch, start, end);
+				accepted(batch !== request && body ? JSON.parse(body.json) : batch, start, end);
 			},
 			(error) => {
 				if (error?.status !== 413) throw error;
