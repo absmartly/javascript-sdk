@@ -6,7 +6,7 @@ import SDK, { EventLogger, EventName } from "./sdk";
 import { publishBatches } from "./publish-batches";
 import { ContextPublisher, PublishParams } from "./publisher";
 import { ContextDataProvider } from "./provider";
-import { ClientRequestOptions } from "./client";
+import Client, { ClientRequestOptions } from "./client";
 import { SDK_VERSION } from "./version";
 import {
 	assignSwitchbackPeriod,
@@ -264,7 +264,7 @@ export default class Context {
 	private _promise?: Promise<ContextData | void>;
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
-	private readonly _deferredPublish = { exposures: 0, goals: 0, skip: 0 };
+	private readonly _deferredPublish = { exposures: 0, goals: 0, skip: 0, priority: false, turn: 0, goalsFirst: false };
 	private _flushPromise?: Promise<Error | undefined>;
 
 	constructor(sdk: SDK, options: ContextOptions, params: ContextParams, promise: ContextData | Promise<ContextData>) {
@@ -1859,7 +1859,9 @@ export default class Context {
 								for (let i = start; i < end; i++) delivered[i] = true;
 								this._logEvent("publish", batch);
 							},
-							this._deferredPublish
+							this._deferredPublish,
+							this._sdk.getClient().publish === Client.prototype.publish &&
+								this._sdk.getClient().request === Client.prototype.request
 					  )
 					: Promise.resolve(send(request));
 		} catch (e) {

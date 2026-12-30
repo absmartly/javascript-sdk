@@ -36,16 +36,21 @@ export function publishBatches(
 	request: PublishParams,
 	send: (batch: PublishParams) => Promise<unknown>,
 	accepted: (batch: PublishParams, start: number, end: number) => void,
-	deferred = { exposures: 0, goals: 0, skip: 0 }
+	deferred = { exposures: 0, goals: 0, skip: 0, priority: false, turn: 0, goalsFirst: false },
+	snapshot = true
 ): Promise<void> {
 	const exposures = request.exposures || [];
 	const goals = request.goals || [];
 	const total = exposures.length + goals.length;
 	const limit = Math.max(1, Math.floor(MAX_MESSAGES / Math.max(1, request.units.length)));
 	let envelopeBytes = 0;
+	let attributes = request.attributes;
+	const wireGoals = snapshot ? goals.slice() : goals;
 	if (total > 1) {
 		const envelope = { ...request, goals: undefined, exposures: undefined };
-		envelopeBytes = publishBytes(JSON.stringify(envelope));
+		const json = JSON.stringify(envelope);
+		envelopeBytes = publishBytes(json);
+		if (snapshot && attributes) attributes = JSON.parse(json).attributes;
 		if (envelopeBytes >= MAX_BYTES) throw tooLarge("Publish metadata exceeds the collector size limit", true);
 	}
 	let batchLimit = limit;
@@ -56,6 +61,20 @@ export function publishBatches(
 	let retrying = false;
 	const previousExposures = deferred.exposures;
 	const previousGoals = deferred.goals;
+	const count = previousExposures + previousGoals;
+	const reserve = deferred.priority && count > 0 && count < total;
+	deferred.priority = false;
+	let startRetry = count ? (deferred.skip || 0) % count : 0;
+	if (reserve) {
+		const turn = deferred.turn || 0;
+		const both = previousExposures > 0 && previousGoals > 0;
+		const goal = !previousExposures || (both && turn % 2 === 0);
+		const cursor = both ? Math.floor(turn / 2) : turn;
+		startRetry = goal ? previousExposures + (cursor % previousGoals) : cursor % previousExposures;
+		const cycle = both ? 2 * Math.max(previousGoals, previousExposures) : count;
+		deferred.turn = turn ? turn - 1 : cycle - 1;
+	}
+	deferred.skip = startRetry;
 
 	function publishRange(start: number, end: number): Promise<void> {
 		if (end - start > batchLimit) {
@@ -72,7 +91,13 @@ export function publishBatches(
 				batch.goals = goals.slice(Math.max(0, start - exposures.length), end - exposures.length);
 			else delete batch.goals;
 		}
-		return Promise.resolve(send(batch)).then(
+		let wire = batch;
+		if (snapshot && total > 1 && (batch.goals || attributes)) {
+			wire = { ...batch };
+			if (attributes) wire.attributes = attributes;
+			if (batch.goals) wire.goals = wireGoals.slice(Math.max(0, start - exposures.length), end - exposures.length);
+		}
+		return Promise.resolve(send(wire)).then(
 			() => {
 				if (rejected) batchLimit = limit;
 				rejected = 0;
@@ -85,7 +110,13 @@ export function publishBatches(
 			},
 			(error) => {
 				if (error?.status !== 413) throw error;
-				if (!error.local) remoteFailure = error;
+				if (!error.local) {
+					remoteFailure = error;
+					if (!retrying) {
+						deferred.goalsFirst = start < exposures.length;
+						if (count) deferred.priority = true;
+					}
+				}
 				if (end - start > 1) {
 					const mid = start + Math.ceil((end - start) / 2);
 					if (!error.local) batchLimit = mid - start;
@@ -108,14 +139,22 @@ export function publishBatches(
 		while (end < limitIndex && end - start < batchLimit) {
 			if (total > 1) {
 				const exposure = end < exposures.length;
-				const item = exposure ? exposures[end] : goals[end - exposures.length];
+				const index = end - exposures.length;
+				const item = exposure ? exposures[end] : wireGoals[index];
+				const json = JSON.stringify(item);
+				if (snapshot && !exposure && wireGoals[index].properties) wireGoals[index] = JSON.parse(json);
 				const prefix = end === start || end === exposures.length ? (exposure ? ',"exposures":[]' : ',"goals":[]') : ",";
-				bytes += prefix.length + publishBytes(JSON.stringify(item));
+				bytes += prefix.length + publishBytes(json);
 				if (end > start && bytes > TARGET_BYTES) break;
 			}
 			end++;
 		}
 		return publishRange(start, end).then(() => {
+			if (snapshot) {
+				for (let i = Math.max(start - exposures.length, 0); i < end - exposures.length; i++) {
+					wireGoals[i] = goals[i];
+				}
+			}
 			if (end < limitIndex) return next(end, limitIndex);
 			return undefined;
 		});
@@ -128,19 +167,25 @@ export function publishBatches(
 		return next(start, previousExposures).then(() => next(exposures.length, end + gap));
 	}
 
-	const fresh = previousGoals
-		? next(previousExposures, exposures.length).then(() => next(exposures.length + previousGoals, total))
-		: next(previousExposures, total);
-	return fresh
+	function fresh() {
+		retrying = false;
+		if (deferred.goalsFirst && goals.length > previousGoals && exposures.length > previousExposures) {
+			return next(exposures.length + previousGoals, total).then(() => next(previousExposures, exposures.length));
+		}
+		return previousGoals
+			? next(previousExposures, exposures.length).then(() => next(exposures.length + previousGoals, total))
+			: next(previousExposures, total);
+	}
+
+	retrying = reserve;
+	const first = reserve ? retry(startRetry, startRetry + 1).then(fresh) : fresh();
+	return first
 		.then(() => {
-			const count = previousExposures + previousGoals;
 			if (!count) return undefined;
 			retrying = true;
-			const start = (deferred.skip || 0) % count;
-			deferred.skip = start;
-			return retry(start, count).then(() => {
+			return retry(startRetry + (reserve ? 1 : 0), count).then(() => {
 				deferred.skip = 0;
-				return retry(0, start);
+				return retry(0, startRetry);
 			});
 		})
 		.then(() => {

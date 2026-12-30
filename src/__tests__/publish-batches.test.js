@@ -15,13 +15,19 @@ const response = (code) => ({
 });
 const bodies = () => transport.mock.calls.map(([, options]) => JSON.parse(options.body));
 const names = () => bodies().map((body) => body.goals.map((goal) => goal.name));
-const makeContext = async (units = { user: "one" }, eventLogger = jest.fn(), publisher = undefined) => {
+const makeContext = async (
+	units = { user: "one" },
+	eventLogger = jest.fn(),
+	publisher = undefined,
+	client = undefined
+) => {
 	const sdk = new SDK({
 		endpoint: "https://example.invalid",
 		application: "test",
 		environment: "test",
 		apiKey: "test",
 		retries: 0,
+		client,
 		eventLogger,
 	});
 	const context = sdk.createContextWith({ units }, { experiments: [] }, { publishDelay: -1, publisher });
@@ -41,10 +47,10 @@ it("counts UTF-8 bytes including escape sequences and surrogate pairs", () => {
 	expect(publishBytes(json)).toBe(Buffer.byteLength(json));
 });
 
-it("matches UTF-8 encoding across every UTF-16 code unit beside an ASCII character", () => {
+it("matches UTF-8 encoding across every UTF-16 code unit beside a multibyte character", () => {
 	for (let start = 0; start < 65536; start += 256) {
 		let value = "";
-		for (let i = start; i < start + 256; i++) value += `${String.fromCharCode(i)}x`;
+		for (let i = start; i < start + 256; i++) value += `${String.fromCharCode(i)}é`;
 		const json = JSON.stringify(value);
 		expect(publishBytes(json)).toBe(Buffer.byteLength(json));
 	}
@@ -350,9 +356,15 @@ it("bounds alternating rejections and drains all deliverable goals across publis
 		expect(context.pending()).toBe(1000 - delivered.length);
 	}
 	expect(delivered).toEqual(Array.from({ length: 500 }, (_, i) => 2 * i + 1));
-	transport.mockResolvedValue(response(200));
+	transport.mockClear().mockResolvedValue(response(200));
 	await context.finalize();
-	expect(names().pop()).toEqual(Array.from({ length: 500 }, (_, i) => String(2 * i)));
+	expect(
+		names()
+			.flat()
+			.map(Number)
+			.sort((a, b) => a - b)
+	).toEqual(Array.from({ length: 500 }, (_, i) => 2 * i));
+	expect(context.pending()).toBe(0);
 });
 
 it("keeps all deferred goals behind fresh arrivals and rotates interrupted retries", async () => {
@@ -382,4 +394,109 @@ it("keeps all deferred goals behind fresh arrivals and rotates interrupted retri
 	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
 	expect(delivered).toEqual(["good0", "good1", "good2", "good3", "fresh", "bad2", "bad3"]);
 	expect(context.pending()).toBe(2);
+});
+
+it("retries a recovered goal behind two permanently rejected exposures", async () => {
+	const deferred = { exposures: 0, goals: 0, skip: 0 };
+	const request = { units: [{}], goals: [{ name: "recover" }] };
+	const send = jest.fn().mockRejectedValue(tooLarge("413"));
+	const accepted = jest.fn();
+	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+	request.exposures = [{ id: 1 }, { id: 2 }];
+	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+	send.mockImplementation(async (batch) => {
+		if (batch.exposures) throw tooLarge("413");
+	});
+	for (let i = 0; i < 2; i++) {
+		await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+	}
+	expect(accepted).toHaveBeenCalledTimes(1);
+	expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ goals: request.goals }), 2, 3);
+	expect(deferred.exposures).toBe(2);
+	expect(deferred.goals).toBe(0);
+});
+
+it.each([1, 5])("retries a goal that recovers in round %i under continuing rejections", async (recoverAt) => {
+	const context = await makeContext();
+	const delivered = [];
+	let round = 0;
+	context.track("recover");
+	transport.mockResolvedValueOnce(response(413));
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body).goals.map((goal) => goal.name);
+		if (batch.some((goalName) => goalName.startsWith("bad") || (goalName === "recover" && round < recoverAt)))
+			return response(413);
+		delivered.push(...batch);
+		return response(200);
+	});
+	for (let i = 1; i <= 6; i++) {
+		round = i;
+		transport.mockClear();
+		for (const prefix of ["valid", "bad-a", "bad-b"]) context.track(prefix + i);
+		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+		expect(transport.mock.calls.length).toBeLessThanOrEqual(33);
+	}
+	expect(delivered.sort()).toEqual(["recover", "valid1", "valid2", "valid3", "valid4", "valid5", "valid6"]);
+	expect(context.pending()).toBe(12);
+});
+
+it("reaches deferred goals when rejected exposures keep arriving", async () => {
+	const context = await makeContext();
+	context.track("bad");
+	context.track("recover");
+	transport.mockResolvedValue(response(413));
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	const delivered = [];
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body);
+		if (batch.exposures || batch.goals.some((g) => g.name === "bad")) return response(413);
+		delivered.push(...batch.goals.map((g) => g.name));
+		return response(200);
+	});
+	for (let i = 0; i < 7; i++) {
+		context.treatment(`experiment-${i}`);
+		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	}
+	expect(delivered).toEqual(["recover"]);
+	expect(context.pending()).toBe(8);
+});
+
+it("keeps the original wire values when sizing and splitting a batch", async () => {
+	const context = await makeContext();
+	const value = jest.fn().mockReturnValueOnce("a").mockReturnValueOnce("b").mockReturnValue("changed");
+	for (const goal of ["one", "two"]) context.track(goal, { value: { toJSON: value } });
+	transport.mockResolvedValueOnce(response(413));
+	await context.finalize();
+	expect(value).toHaveBeenCalledTimes(2);
+	expect(bodies().map((body) => body.goals.map((goal) => goal.properties.value))).toEqual([["a", "b"], ["a"], ["b"]]);
+});
+
+it("delivers fresh goals even if two more exposures are rejected on every publish", async () => {
+	const context = await makeContext();
+	const delivered = [];
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body);
+		if (batch.exposures) return response(413);
+		delivered.push(...batch.goals.map((goal) => goal.name));
+		return response(200);
+	});
+	for (let i = 0; i < 6; i++) {
+		context.treatment(`first-${i}`);
+		context.treatment(`second-${i}`);
+		context.track(`goal-${i}`);
+		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	}
+	expect(delivered).toEqual(["goal-0", "goal-1", "goal-2", "goal-3", "goal-4", "goal-5"]);
+	expect(context.pending()).toBe(12);
+});
+
+it("preserves original property types for custom clients", async () => {
+	const client = { getEnvironment: () => "dev", publish: jest.fn().mockResolvedValue(undefined) };
+	const context = await makeContext(undefined, undefined, undefined, client);
+	const date = new Date(123);
+	context.track("a", { date });
+	context.track("b");
+	await context.finalize();
+	expect(client.publish.mock.calls[0][0].goals[0].properties.date).toBe(date);
 });
