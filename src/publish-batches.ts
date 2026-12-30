@@ -72,7 +72,7 @@ export function publishBatches(
 	const previousExposures = deferred.exposures;
 	const previousGoals = deferred.goals;
 	const count = previousExposures + previousGoals;
-	const reserve = deferred.priority && count > 0;
+	const reserve = count > 0 && (deferred.priority || total === 1);
 	deferred.priority = false;
 	let startRetry = count ? (deferred.skip || 0) % count : 0;
 	if (reserve) {

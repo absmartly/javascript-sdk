@@ -1887,10 +1887,15 @@ export default class Context {
 		// form defensively, so a flush can never get stuck referencing a settled
 		// promise. `.finally()` is avoided (not part of the ES6 Promise contract
 		// the documented IE 10 target relies on a polyfill for).
-		publishResult.then(onSuccess, onFailure).then(settle, (e) => {
-			this._flushPromise = undefined;
-			rejectFlush(e);
-		});
+		publishResult
+			.then(
+				() => settle(onSuccess()),
+				(reason) => settle(onFailure(reason))
+			)
+			.then(undefined, (e) => {
+				this._flushPromise = undefined;
+				rejectFlush(e);
+			});
 
 		return flush;
 	}

@@ -563,3 +563,29 @@ it("preserves original property types when a client overrides put", async () => 
 	await context.finalize();
 	expect(client.put.mock.calls[0][0].body.goals[0].properties.date).toBe(date);
 });
+
+it("captures a lone rejected goal and its attributes when the retry starts", async () => {
+	const context = await makeContext();
+	const cart = { quantity: 1 };
+	const price = jest.fn(() => cart.quantity * 5);
+	context.attribute("current", cart);
+	context.track("cart", { cart, price: { toJSON: price } });
+	transport.mockResolvedValueOnce(response(413));
+	try {
+		await context.publish();
+	} catch (error) {
+		expect(error.status).toBe(413);
+	}
+	expect(context.pending()).toBe(1);
+	cart.quantity = 2;
+	const sent = context.publish();
+	cart.quantity = 99;
+	await sent;
+	expect(price).toHaveBeenCalledTimes(2);
+	expect(bodies().map((body) => body.goals[0].properties)).toEqual([
+		{ cart: { quantity: 1 }, price: 5 },
+		{ cart: { quantity: 2 }, price: 10 },
+	]);
+	expect(bodies()[1].attributes).toContainEqual(expect.objectContaining({ name: "current", value: { quantity: 2 } }));
+	expect(context.pending()).toBe(0);
+});
