@@ -182,3 +182,102 @@ it("keeps an event rejected alone by the collector and delivers the following go
 	await context.publish();
 	expect(names()).toEqual([["bad", "good"], ["bad"], ["good"], ["bad"]]);
 });
+
+it("passes repeatedly rejected goals on the next flush, including arrivals during publish", async () => {
+	const context = await makeContext();
+	const accepted = [];
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body).goals.map((goal) => goal.name);
+		if (batch.some((goalName) => goalName.startsWith("bad"))) return response(413);
+		accepted.push(...batch);
+		return response(200);
+	});
+	for (const goalName of ["bad1", "bad2", "good1", "good2"]) context.track(goalName);
+	const first = context.publish();
+	context.track("new");
+	await expect(first).rejects.toMatchObject({ status: 413 });
+	expect(context.pending()).toBe(5);
+	await expect(context.finalize()).rejects.toMatchObject({ status: 413 });
+	expect(accepted).toEqual(["good1", "good2", "new"]);
+	expect(context.pending()).toBe(2);
+	expect(context.isFinalized()).toBe(false);
+	context.track("later");
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	expect(accepted).toEqual(["good1", "good2", "new", "later"]);
+	transport.mockResolvedValue(response(200));
+	await context.finalize();
+	expect(names().pop()).toEqual(["bad1", "bad2"]);
+	expect(context.pending()).toBe(0);
+});
+
+it("resumes across rejected exposures and goals without losing the retry position on a 401", async () => {
+	const request = {
+		units: [{}],
+		exposures: [{ id: 1 }, { id: 2 }],
+		goals: [{ name: "bad1" }, { name: "bad2" }, { name: "good" }],
+	};
+	const deferred = { exposures: 0, goals: 0 };
+	const accepted = jest.fn();
+	const send = async (batch) => {
+		if (batch.exposures || batch.goals.some((goal) => goal.name !== "good")) throw tooLarge("413");
+	};
+	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+	await expect(
+		publishBatches(
+			request,
+			async () => {
+				throw new Error("401");
+			},
+			accepted,
+			deferred
+		)
+	).rejects.toThrow("401");
+	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
+	expect(accepted).toHaveBeenCalledTimes(1);
+	expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ goals: [{ name: "good" }] }), 4, 5);
+});
+
+it("bounds remote splitting even if every singleton is accepted", async () => {
+	const context = await makeContext();
+	for (let i = 0; i < 256; i++) context.track(String(i));
+	transport.mockImplementation(async (_, options) => response(JSON.parse(options.body).goals.length > 1 ? 413 : 200));
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	expect(transport).toHaveBeenCalledTimes(33);
+	const accepted = names()
+		.filter((batch) => batch.length === 1)
+		.flat();
+	expect(accepted.length).toBeGreaterThan(0);
+	expect(context.pending()).toBe(256 - accepted.length);
+	transport.mockResolvedValue(response(200));
+	await context.finalize();
+	expect(accepted.concat(names().pop())).toEqual(Array.from({ length: 256 }, (_, i) => String(i)));
+});
+
+it("does not resend an acknowledged PUT when there is no JSON response", async () => {
+	const context = await makeContext();
+	transport.mockResolvedValue({
+		ok: true,
+		status: 204,
+		json: async () => {
+			throw new SyntaxError("empty");
+		},
+	});
+	context.track("once");
+	await context.publish();
+	await context.finalize();
+	expect(names()).toEqual([["once"]]);
+	expect(context.pending()).toBe(0);
+});
+
+it("queues a goal before the goal observer finalizes", async () => {
+	let closing;
+	const context = await makeContext(undefined, (c, eventName) => {
+		if (eventName === "goal") closing = c.finalize();
+	});
+	context.track("last");
+	await closing;
+	expect(context.isFinalized()).toBe(true);
+	expect(context.pending()).toBe(0);
+	expect(names()).toEqual([["last"]]);
+});

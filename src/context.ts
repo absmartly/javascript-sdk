@@ -264,6 +264,7 @@ export default class Context {
 	private _promise?: Promise<ContextData | void>;
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
+	private readonly _deferredPublish = { exposures: 0, goals: 0 };
 	private _flushPromise?: Promise<Error | undefined>;
 
 	constructor(sdk: SDK, options: ContextOptions, params: ContextParams, promise: ContextData | Promise<ContextData>) {
@@ -1616,12 +1617,12 @@ export default class Context {
 	private _track(goalName: string, properties?: Record<string, unknown>) {
 		const props = this._validateGoal(goalName, properties);
 		const goalEvent: Goal = { name: goalName, properties: props, achievedAt: Date.now() };
-		this._logEvent("goal", goalEvent);
-
+		this._checkNotFinalized();
 		this._goals.push(goalEvent);
 		this._pending++;
+		this._logEvent("goal", goalEvent);
 
-		this._setTimeout();
+		if (this._pending > 0) this._setTimeout();
 	}
 
 	private _setTimeout() {
@@ -1850,11 +1851,16 @@ export default class Context {
 			const send = (batch: PublishParams) => this._publisher.publish(batch, this._sdk, this, requestOptions);
 			publishResult =
 				this._publisher.publish === ContextPublisher.prototype.publish
-					? publishBatches(request, send, (batch, start, end) => {
-							if (batch === request) return;
-							for (let i = start; i < end; i++) delivered[i] = true;
-							this._logEvent("publish", batch);
-					  })
+					? publishBatches(
+							request,
+							send,
+							(batch, start, end) => {
+								if (batch === request) return;
+								for (let i = start; i < end; i++) delivered[i] = true;
+								this._logEvent("publish", batch);
+							},
+							this._deferredPublish
+					  )
 					: Promise.resolve(send(request));
 		} catch (e) {
 			const result = onFailure(e);

@@ -229,6 +229,7 @@ export default class Client {
 					});
 				}
 
+				if (publishing && (response.status === 204 || response.status === 205)) return undefined;
 				return response.json();
 			});
 		};

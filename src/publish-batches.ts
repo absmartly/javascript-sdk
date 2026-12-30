@@ -5,6 +5,7 @@ const TARGET_BYTES = 9 * MIB;
 const MAX_BYTES = 10 * MIB;
 const MAX_MESSAGES = 9000;
 const MAX_CONSECUTIVE_REJECTIONS = 2;
+const MAX_ATTEMPTS_AFTER_413 = 32;
 
 export function publishBytes(json: string): number {
 	let bytes = json.length;
@@ -35,7 +36,8 @@ export function tooLarge(message: string, local = false) {
 export function publishBatches(
 	request: PublishParams,
 	send: (batch: PublishParams) => Promise<unknown>,
-	accepted: (batch: PublishParams, start: number, end: number) => void
+	accepted: (batch: PublishParams, start: number, end: number) => void,
+	deferred = { exposures: 0, goals: 0 }
 ): Promise<void> {
 	const exposures = request.exposures || [];
 	const goals = request.goals || [];
@@ -50,12 +52,17 @@ export function publishBatches(
 	let batchLimit = limit;
 	let failure: Error | undefined;
 	let rejected = 0;
+	let remoteFailure: Error | undefined;
+	let remainingAttempts = MAX_ATTEMPTS_AFTER_413;
+	const previousExposures = deferred.exposures;
+	const previousGoals = deferred.goals;
 
 	function publishRange(start: number, end: number): Promise<void> {
 		if (end - start > batchLimit) {
 			const cut = start + batchLimit;
 			return publishRange(start, cut).then(() => publishRange(cut, end));
 		}
+		if (remoteFailure && remainingAttempts-- === 0) throw remoteFailure;
 		let batch = request;
 		if (start !== 0 || end !== total) {
 			batch = { ...request };
@@ -73,22 +80,26 @@ export function publishBatches(
 			},
 			(error) => {
 				if (error?.status !== 413) throw error;
+				if (!error.local) remoteFailure = error;
 				if (end - start > 1) {
 					const mid = start + Math.ceil((end - start) / 2);
 					if (!error.local) batchLimit = mid - start;
 					return publishRange(start, mid).then(() => publishRange(mid, end));
 				}
 				failure = error;
+				if (start < exposures.length) deferred.exposures++;
+				else deferred.goals++;
 				if (!error.local && ++rejected >= MAX_CONSECUTIVE_REJECTIONS) throw error;
 				return undefined;
 			}
 		);
 	}
 
-	function next(start: number): Promise<void> {
+	function next(start: number, limitIndex: number): Promise<void> {
+		if (start === limitIndex) return Promise.resolve();
 		let end = start;
 		let bytes = envelopeBytes;
-		while (end < total && end - start < batchLimit) {
+		while (end < limitIndex && end - start < batchLimit) {
 			if (total > 1) {
 				const exposure = end < exposures.length;
 				const item = exposure ? exposures[end] : goals[end - exposures.length];
@@ -99,11 +110,23 @@ export function publishBatches(
 			end++;
 		}
 		return publishRange(start, end).then(() => {
-			if (end < total) return next(end);
-			if (failure) throw failure;
+			if (end < limitIndex) return next(end, limitIndex);
 			return undefined;
 		});
 	}
 
-	return next(0);
+	const fresh = previousGoals
+		? next(previousExposures, exposures.length).then(() => next(exposures.length + previousGoals, total))
+		: next(previousExposures, total);
+	return fresh
+		.then(() => {
+			if (!previousExposures && !previousGoals) return undefined;
+			deferred.exposures = 0;
+			deferred.goals = 0;
+			if (previousExposures === exposures.length) return next(0, previousExposures + previousGoals);
+			return next(0, previousExposures).then(() => next(exposures.length, exposures.length + previousGoals));
+		})
+		.then(() => {
+			if (failure) throw failure;
+		});
 }
