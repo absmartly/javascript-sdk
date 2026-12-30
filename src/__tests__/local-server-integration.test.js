@@ -9,6 +9,7 @@ describe("Local server integration (real HTTP)", () => {
 	let server;
 	let baseUrl;
 	const requests = [];
+	const putStatuses = [];
 	let contextResponse = { experiments: [] };
 
 	beforeAll((done) => {
@@ -21,6 +22,7 @@ describe("Local server integration (real HTTP)", () => {
 					method: req.method,
 					url: req.url,
 					headers: req.headers,
+					raw: bodyStr,
 					body: bodyStr.length > 0 ? JSON.parse(bodyStr) : undefined,
 				};
 				requests.push(record);
@@ -30,8 +32,8 @@ describe("Local server integration (real HTTP)", () => {
 					res.statusCode = 200;
 					res.end(JSON.stringify(contextResponse));
 				} else if (req.method === "PUT") {
-					res.statusCode = 200;
-					res.end(JSON.stringify({}));
+					res.statusCode = putStatuses.shift() || 200;
+					res.end(res.statusCode === 205 ? undefined : String(res.statusCode));
 				} else {
 					res.statusCode = 405;
 					res.end("{}");
@@ -48,6 +50,7 @@ describe("Local server integration (real HTTP)", () => {
 
 	beforeEach(() => {
 		requests.length = 0;
+		putStatuses.length = 0;
 		contextResponse = { experiments: [] };
 	});
 
@@ -121,6 +124,83 @@ describe("Local server integration (real HTTP)", () => {
 		expect(Array.isArray(body.exposures)).toBe(true);
 		expect(body.exposures.length).toBeGreaterThan(0);
 	});
+
+	async function publishSplit(order, failSecond = false) {
+		const accepted = [];
+		const cart = { items: [{ quantity: 2 }] };
+		const price = jest.fn(() => 10);
+		const sdk = new SDK({
+			endpoint: baseUrl,
+			apiKey: "test-api-key",
+			application: "www",
+			environment: "development",
+			retries: 0,
+			eventLogger(_, eventName, data) {
+				if (eventName !== "publish") return;
+				const goal = data.goals[0];
+				accepted.push([
+					goal.name,
+					data.units[0].uid,
+					data.attributes[0].value.region,
+					goal.properties.cart.items[0].quantity,
+				]);
+				if (accepted.length === 1) {
+					data.units[0].uid = "redacted";
+					data.attributes[0].value.region = "redacted";
+					goal.properties.cart.items[0].quantity = 0;
+				}
+			},
+		});
+		const context = sdk.createContextWith({ units: { user: "123" } }, { experiments: [] }, { publishDelay: -1 });
+		await context.ready();
+		context.attribute("account", { region: "west", order });
+		for (const goalName of ["first", "second"]) context.track(goalName, { order, cart, price: { toJSON: price } });
+		putStatuses.push(413, 205, ...(failSecond ? [401, 205] : [205]));
+		if (failSecond) {
+			await expect(context.publish()).rejects.toThrow("401");
+			expect(context.pending()).toBe(1);
+		} else {
+			await context.publish();
+		}
+		await context.finalize();
+		expect(context.pending()).toBe(0);
+		expect(context.isFinalized()).toBe(true);
+		expect(price).toHaveBeenCalledTimes(failSecond ? 3 : 2);
+		expect(requests.map(({ method, url, body }) => [method, url, body.goals.map((g) => g.name)])).toEqual([
+			["PUT", "/context", ["first", "second"]],
+			["PUT", "/context", ["first"]],
+			["PUT", "/context", ["second"]],
+			...(failSecond ? [["PUT", "/context", ["second"]]] : []),
+		]);
+		const original = requests[0].body;
+		expect(original.units[0].uid).not.toBe("redacted");
+		expect(original.attributes[0].value.region).toBe("west");
+		for (const { body } of requests.slice(1)) {
+			expect([body.units, body.attributes, body.hashed, body.goals[0].properties.cart.items[0].quantity]).toEqual(
+				[original.units, original.attributes, true, 2]
+			);
+		}
+		expect(accepted).toEqual([
+			["first", original.units[0].uid, "west", 2],
+			["second", original.units[0].uid, "west", 2],
+		]);
+		expect(context.getAttribute("account").region).toBe("west");
+		expect(cart.items[0].quantity).toBe(2);
+	}
+
+	it("splits a real 413 and isolates both accepted PUTs and notifications from logger redaction", async () => {
+		await publishSplit(123);
+	});
+
+	it.each([false, true])(
+		"preserves exact wire numbers and nested values through redaction (retry %s)",
+		async (retry) => {
+			await publishSplit(JSON.rawJSON("9007199254740993"), retry);
+			for (const { body, raw } of requests) {
+				expect(raw.split('"order":9007199254740993').length - 1).toBe(body.goals.length + 1);
+			}
+		}
+	);
 
 	it.each([
 		["not set", {}, []],

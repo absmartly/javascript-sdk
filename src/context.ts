@@ -3,9 +3,10 @@ import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
 import { insertUniqueSorted } from "./algorithm";
 import SDK, { EventLogger, EventName } from "./sdk";
+import { createPublishState, publishBatches } from "./publish-batches";
 import { ContextPublisher, PublishParams } from "./publisher";
 import { ContextDataProvider } from "./provider";
-import { ClientRequestOptions } from "./client";
+import Client, { ClientRequestOptions } from "./client";
 import { SDK_VERSION } from "./version";
 import {
 	assignSwitchbackPeriod,
@@ -263,6 +264,7 @@ export default class Context {
 	private _promise?: Promise<ContextData | void>;
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
+	private _deferredPublish = createPublishState();
 	private _flushPromise?: Promise<Error | undefined>;
 
 	constructor(sdk: SDK, options: ContextOptions, params: ContextParams, promise: ContextData | Promise<ContextData>) {
@@ -1615,12 +1617,12 @@ export default class Context {
 	private _track(goalName: string, properties?: Record<string, unknown>) {
 		const props = this._validateGoal(goalName, properties);
 		const goalEvent: Goal = { name: goalName, properties: props, achievedAt: Date.now() };
-		this._logEvent("goal", goalEvent);
-
+		this._checkNotFinalized();
 		this._goals.push(goalEvent);
 		this._pending++;
+		this._logEvent("goal", goalEvent);
 
-		this._setTimeout();
+		if (this._pending > 0) this._setTimeout();
 	}
 
 	private _setTimeout() {
@@ -1776,7 +1778,7 @@ export default class Context {
 		// remain pending for a later flush. `_flushPromise` tracks this in-flight
 		// attempt so concurrent callers (e.g. `finalize()`) can wait on it instead of
 		// racing the synchronous reset above.
-		const pendingCount = this._pending;
+		const delivered: boolean[] = [];
 		const pendingExposures = this._exposures;
 		const pendingGoals = this._goals;
 
@@ -1798,14 +1800,16 @@ export default class Context {
 			// plain string) is passed through unchanged to preserve its original shape.
 			const e = this._asFailure(reason);
 
-			this._pending += pendingCount;
+			const unsentExposures = pendingExposures.filter((_, i) => !delivered[i]);
+			const unsentGoals = pendingGoals.filter((_, i) => !delivered[pendingExposures.length + i]);
+			this._pending += unsentExposures.length + unsentGoals.length;
 			// Prepend rather than append: the restored batch failed to send while
 			// this._exposures/this._goals were already accumulating newer events
 			// recorded during the in-flight publish, so appending would put the
 			// older, previously-recorded events after the newer ones — reordering
 			// exposures/goals as seen by the collector.
-			this._exposures = pendingExposures.concat(this._exposures);
-			this._goals = pendingGoals.concat(this._goals);
+			this._exposures = unsentExposures.concat(this._exposures);
+			this._goals = unsentGoals.concat(this._goals);
 
 			this._logError(e);
 
@@ -1826,7 +1830,8 @@ export default class Context {
 		// internally, and `callback()` still runs unconditionally afterward so
 		// `publish()`/`finalize()`'s own promise settles either way.
 		const onSuccess = (): undefined => {
-			this._logEvent("publish", request);
+			this._deferredPublish = createPublishState();
+			if (!delivered.length) this._logEvent("publish", request);
 
 			if (typeof callback === "function") {
 				callback();
@@ -1835,6 +1840,17 @@ export default class Context {
 			return undefined;
 		};
 
+		let resolveFlush!: (result: Error | undefined) => void;
+		let rejectFlush!: (error: unknown) => void;
+		const flush = new Promise<Error | undefined>((resolve, reject) => {
+			resolveFlush = resolve;
+			rejectFlush = reject;
+		});
+		this._flushPromise = flush;
+		const settle = (result: Error | undefined) => {
+			this._flushPromise = undefined;
+			resolveFlush(result);
+		};
 		let publishResult: Promise<void>;
 		try {
 			// `Promise.resolve(...)` normalizes the extension point: a custom
@@ -1844,11 +1860,27 @@ export default class Context {
 			// publisher, or a forgotten `return`). Without normalizing, the `.then`
 			// access below would throw synchronously outside this `try`, bricking
 			// the flush before the queue could be restored or the callback invoked.
-			publishResult = Promise.resolve(this._publisher.publish(request, this._sdk, this, requestOptions));
+			const client = this._sdk.getClient();
+			const send = (batch: PublishParams) => this._publisher.publish(batch, this._sdk, this, requestOptions);
+			publishResult =
+				this._publisher.publish === ContextPublisher.prototype.publish &&
+				client.publish === Client.prototype.publish &&
+				client.put === Client.prototype.put &&
+				client.request === Client.prototype.request
+					? publishBatches(
+							request,
+							(batch, body) => (body ? client.put({ ...requestOptions, path: "/context", body }) : send(batch)),
+							(batch, start, end) => {
+								if (batch === request) return;
+								for (let i = start; i < end; i++) delivered[i] = true;
+								this._logEvent("publish", batch);
+							},
+							this._deferredPublish
+					  )
+					: Promise.resolve(send(request));
 		} catch (e) {
-			const result = onFailure(e);
-			this._flushPromise = undefined;
-			return Promise.resolve(result);
+			settle(onFailure(e));
+			return flush;
 		}
 
 		// Neither `onSuccess` nor `onFailure` throws (both isolate observer
@@ -1857,18 +1889,17 @@ export default class Context {
 		// form defensively, so a flush can never get stuck referencing a settled
 		// promise. `.finally()` is avoided (not part of the ES6 Promise contract
 		// the documented IE 10 target relies on a polyfill for).
-		this._flushPromise = publishResult.then(onSuccess, onFailure).then(
-			(result) => {
+		publishResult
+			.then(
+				() => settle(onSuccess()),
+				(reason) => settle(onFailure(reason))
+			)
+			.then(undefined, (e) => {
 				this._flushPromise = undefined;
-				return result;
-			},
-			(e) => {
-				this._flushPromise = undefined;
-				throw e;
-			}
-		);
+				rejectFlush(e);
+			});
 
-		return this._flushPromise;
+		return flush;
 	}
 
 	private _refresh(callback?: (error?: Error) => void, requestOptions?: ClientRequestOptions) {
