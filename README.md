@@ -354,7 +354,7 @@ await context.publish().then(() => {
 
 The default context publisher sends large queues in sequential requests. Each request targets 9 MiB of UTF-8 JSON and at most 9,000 messages, budgeting one message per unit for each event. An individual event can use the full 10 MiB collector limit. Requests larger than 64 KiB use fetch without keepalive, so await publishing before navigating away.
 
-On HTTP 413, the SDK tries smaller batches. If a single event cannot fit, it stays pending and the publish rejects. Other events can still be delivered. The next publish tries the remaining events, including new arrivals, before retrying previously rejected single events. This can change delivery order. Two consecutive single-event 413 responses stop the attempt. After the first remote 413, the SDK makes at most 32 more batch attempts per publish. If any events remain, the publish rejects and you can retry. A 204 or 205 response acknowledges the request without a JSON body. Other failures stop it immediately after transport retries. Only unconfirmed events return to the queue ahead of events tracked during the publish. An ambiguous timeout can still lead to duplicates.
+On HTTP 413, the SDK tries smaller batches. If a single event cannot fit, it stays pending and the publish rejects. Other events can still be delivered. The next publish tries the remaining events, including new arrivals, before retrying previously rejected single events. This can change delivery order. Two consecutive single-event 413 responses stop the attempt. After the first remote 413, the SDK makes at most 32 more batch attempts per publish. If any events remain, the publish rejects. Several publishes may be needed to reach all deliverable events. A 204 or 205 response acknowledges the request without a JSON body. Other failures stop it immediately after transport retries. Only unconfirmed events return to the queue ahead of events tracked during the publish. An ambiguous timeout can still lead to duplicates.
 
 The queue lives in memory and can grow during prolonged failures. Correct the underlying problem and call `publish()` again. A failed `finalize()` leaves the context open. Custom publishers control their own batching.
 
@@ -413,7 +413,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `"error"`    | Context receives an error                       | Error object thrown                          |
 | `"ready"`    | Context turns ready                             | Data used to initialize the context          |
 | `"refresh"`  | `refresh()` method succeeds                     | Data used to refresh the context             |
-| `"publish"`  | Each accepted publish request                  | Data sent to the A/B Smartly event collector |
+| `"publish"`  | Each accepted publish request                   | Data sent to the A/B Smartly event collector |
 | `"exposure"` | `treatment()` method succeeds on first exposure | Exposure data enqueued for publishing        |
 | `"goal"`     | `track()` method succeeds                       | Goal data enqueued for publishing            |
 | `"finalize"` | `finalize()` method succeeds the first time     | undefined                                    |

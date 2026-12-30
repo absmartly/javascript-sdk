@@ -1,5 +1,6 @@
 import { AbortController as SDKAbortController } from "../abort";
 import SDK from "../sdk";
+import { ContextPublisher } from "../publisher";
 import transport from "../fetch";
 import { publishBytes, publishBatches, tooLarge } from "../publish-batches";
 
@@ -14,7 +15,7 @@ const response = (code) => ({
 });
 const bodies = () => transport.mock.calls.map(([, options]) => JSON.parse(options.body));
 const names = () => bodies().map((body) => body.goals.map((goal) => goal.name));
-const makeContext = async (units = { user: "one" }, eventLogger = jest.fn()) => {
+const makeContext = async (units = { user: "one" }, eventLogger = jest.fn(), publisher = undefined) => {
 	const sdk = new SDK({
 		endpoint: "https://example.invalid",
 		application: "test",
@@ -23,7 +24,7 @@ const makeContext = async (units = { user: "one" }, eventLogger = jest.fn()) => 
 		retries: 0,
 		eventLogger,
 	});
-	const context = sdk.createContextWith({ units }, { experiments: [] }, { publishDelay: -1 });
+	const context = sdk.createContextWith({ units }, { experiments: [] }, { publishDelay: -1, publisher });
 	await context.ready();
 	return context;
 };
@@ -38,6 +39,15 @@ afterEach(() => jest.restoreAllMocks());
 it("counts UTF-8 bytes including escape sequences and surrogate pairs", () => {
 	const json = JSON.stringify({ value: '𝄞é中\n\\"\ud800' });
 	expect(publishBytes(json)).toBe(Buffer.byteLength(json));
+});
+
+it("matches UTF-8 encoding across every UTF-16 code unit beside an ASCII character", () => {
+	for (let start = 0; start < 65536; start += 256) {
+		let value = "";
+		for (let i = start; i < start + 256; i++) value += `${String.fromCharCode(i)}x`;
+		const json = JSON.stringify(value);
+		expect(publishBytes(json)).toBe(Buffer.byteLength(json));
+	}
 });
 
 it("drains a backlog after authorisation recovers using the actual encoded body", async () => {
@@ -280,4 +290,67 @@ it("queues a goal before the goal observer finalizes", async () => {
 	expect(context.isFinalized()).toBe(true);
 	expect(context.pending()).toBe(0);
 	expect(names()).toEqual([["last"]]);
+});
+
+it("allows a delegating publisher to use the full collector limit", async () => {
+	class Delegate extends ContextPublisher {
+		publish(...args) {
+			return super.publish(...args);
+		}
+	}
+	const context = await makeContext(undefined, undefined, new Delegate());
+	context.track("a", { value: "x".repeat(9 * mib) });
+	context.track("b");
+	await context.finalize();
+	expect(names()).toEqual([["a", "b"]]);
+	expect(context.pending()).toBe(0);
+});
+
+it("does not queue a goal if capturing its properties finalizes the context", async () => {
+	const context = await makeContext();
+	let closing;
+	expect(() =>
+		context.track("late", {
+			get value() {
+				closing = context.finalize();
+				return "late";
+			},
+		})
+	).toThrow();
+	await closing;
+	expect(context.pending()).toBe(0);
+	expect(context.isFinalized()).toBe(true);
+});
+
+it("resumes full batches once a rejected event is isolated", async () => {
+	const context = await makeContext();
+	for (let i = 0; i < 128; i++) context.track(String(i));
+	transport.mockImplementation(async (_, options) =>
+		response(JSON.parse(options.body).goals[0].name === "0" ? 413 : 200)
+	);
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	expect(context.pending()).toBe(1);
+	expect(names().pop()).toHaveLength(64);
+});
+
+it("bounds alternating rejections and drains all deliverable goals across publishes", async () => {
+	const context = await makeContext();
+	const delivered = [];
+	for (let i = 0; i < 1000; i++) context.track(String(i));
+	transport.mockImplementation(async (_, options) => {
+		const batch = JSON.parse(options.body).goals.map((goal) => Number(goal.name));
+		if (batch.some((id) => id % 2 === 0)) return response(413);
+		delivered.push(...batch);
+		return response(200);
+	});
+	for (let round = 0; round < 200 && context.pending() > 500; round++) {
+		transport.mockClear();
+		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+		expect(transport.mock.calls.length).toBeLessThanOrEqual(33);
+		expect(context.pending()).toBe(1000 - delivered.length);
+	}
+	expect(delivered).toEqual(Array.from({ length: 500 }, (_, i) => 2 * i + 1));
+	transport.mockResolvedValue(response(200));
+	await context.finalize();
+	expect(names().pop()).toEqual(Array.from({ length: 500 }, (_, i) => String(2 * i)));
 });

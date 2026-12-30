@@ -24,9 +24,8 @@ export function publishBytes(json: string): number {
 	return bytes;
 }
 
-export function exceedsPublishLimit(request: PublishParams, bytes: number) {
-	const count = (request.goals?.length || 0) + (request.exposures?.length || 0);
-	return bytes > (count === 1 ? MAX_BYTES : TARGET_BYTES);
+export function exceedsPublishLimit(bytes: number) {
+	return bytes > MAX_BYTES;
 }
 
 export function tooLarge(message: string, local = false) {

@@ -184,7 +184,7 @@ export default class Client {
 		if (publishing && options.signal?.aborted) return Promise.reject(new AbortError());
 		const payload = publishing ? JSON.stringify(options.body) : undefined;
 		const bytes = payload === undefined ? 0 : publishBytes(payload);
-		if (publishing && exceedsPublishLimit(options.body as PublishParams, bytes)) {
+		if (publishing && exceedsPublishLimit(bytes)) {
 			return Promise.reject(tooLarge("Publish request exceeds the SDK size limit", true));
 		}
 		const controller = new AbortController();
