@@ -7,7 +7,7 @@ import { AbortError, RetryError, TimeoutError } from "./errors";
 import { AbortSignal as ABsmartlyAbortSignal } from "./abort-controller-shim";
 import { ContextOptions, ContextParams } from "./context";
 import { PublishParams } from "./publisher";
-import { exceedsPublishLimit, publishBytes, tooLarge } from "./publish-batches";
+import { EncodedPublish, MAX_BYTES, publishBytes, tooLarge } from "./publish-batches";
 import { toWellFormedString } from "./utils";
 
 export type FetchResponse = {
@@ -182,10 +182,14 @@ export default class Client {
 
 		const publishing = options.method === "PUT" && options.path === "/context" && options.body !== undefined;
 		if (publishing && options.signal?.aborted) return Promise.reject(new AbortError());
-		const payload = publishing ? JSON.stringify(options.body) : undefined;
+		const payload = publishing
+			? options.body instanceof EncodedPublish
+				? options.body.json
+				: JSON.stringify(options.body)
+			: undefined;
 		if (publishing && options.signal?.aborted) return Promise.reject(new AbortError());
 		const bytes = payload === undefined ? 0 : publishBytes(payload);
-		if (publishing && exceedsPublishLimit(bytes)) {
+		if (publishing && bytes > MAX_BYTES) {
 			return Promise.reject(tooLarge("Publish request exceeds the SDK size limit", true));
 		}
 		const controller = new AbortController();
@@ -262,7 +266,10 @@ export default class Client {
 			delete tryWith.timedout;
 
 			return tryOnce().catch((reason: Error & { _bail?: boolean; status?: number }) => {
-				if (reason.status === 413) throw reason;
+				if (reason.status === 413) {
+					if (controller.signal.aborted) throw tryWith.timedout ? new TimeoutError(timeout) : new AbortError();
+					throw reason;
+				}
 				console.warn(reason);
 
 				// timeout <= 0 means "no deadline": the retry budget is governed by

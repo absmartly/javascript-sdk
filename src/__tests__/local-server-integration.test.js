@@ -9,6 +9,7 @@ describe("Local server integration (real HTTP)", () => {
 	let server;
 	let baseUrl;
 	const requests = [];
+	const putStatuses = [];
 	let contextResponse = { experiments: [] };
 
 	beforeAll((done) => {
@@ -21,6 +22,7 @@ describe("Local server integration (real HTTP)", () => {
 					method: req.method,
 					url: req.url,
 					headers: req.headers,
+					raw: bodyStr,
 					body: bodyStr.length > 0 ? JSON.parse(bodyStr) : undefined,
 				};
 				requests.push(record);
@@ -30,8 +32,8 @@ describe("Local server integration (real HTTP)", () => {
 					res.statusCode = 200;
 					res.end(JSON.stringify(contextResponse));
 				} else if (req.method === "PUT") {
-					res.statusCode = 200;
-					res.end(JSON.stringify({}));
+					res.statusCode = putStatuses.shift() || 200;
+					res.end(res.statusCode === 205 ? undefined : "{}");
 				} else {
 					res.statusCode = 405;
 					res.end("{}");
@@ -48,6 +50,7 @@ describe("Local server integration (real HTTP)", () => {
 
 	beforeEach(() => {
 		requests.length = 0;
+		putStatuses.length = 0;
 		contextResponse = { experiments: [] };
 	});
 
@@ -120,6 +123,57 @@ describe("Local server integration (real HTTP)", () => {
 		expect(body.goals[0].name).toBe("payment");
 		expect(Array.isArray(body.exposures)).toBe(true);
 		expect(body.exposures.length).toBeGreaterThan(0);
+	});
+
+	async function publishSplit(order) {
+		const accepted = [];
+		const sdk = new SDK({
+			endpoint: baseUrl,
+			apiKey: "test-api-key",
+			application: "www",
+			environment: "development",
+			retries: 0,
+			eventLogger(_, eventName, data) {
+				if (eventName !== "publish") return;
+				accepted.push(data.goals.map((goal) => goal.name));
+				data.units[0].uid = "redacted";
+				data.attributes[0].value.region = "redacted";
+			},
+		});
+		const context = sdk.createContextWith({ units: { user: "123" } }, { experiments: [] }, { publishDelay: -1 });
+		await context.ready();
+		context.attribute("account", { region: "west", order });
+		context.track("first", { order });
+		context.track("second", { order });
+		putStatuses.push(413, 205, 205);
+		await context.publish();
+		await context.finalize();
+		expect(context.pending()).toBe(0);
+		expect(accepted).toEqual([["first"], ["second"]]);
+		expect(requests.map(({ method, url, body }) => [method, url, body.goals.map((g) => g.name)])).toEqual([
+			["PUT", "/context", ["first", "second"]],
+			["PUT", "/context", ["first"]],
+			["PUT", "/context", ["second"]],
+		]);
+	}
+
+	it("splits a real 413 and isolates both accepted PUTs from logger redaction", async () => {
+		await publishSplit(123);
+		const original = requests[0].body;
+		expect(original.units[0].uid).not.toBe("redacted");
+		expect(original.attributes[0].value.region).toBe("west");
+		for (const { body } of requests.slice(1)) {
+			expect(body.units).toEqual(original.units);
+			expect(body.attributes).toEqual(original.attributes);
+			expect(body.hashed).toBe(true);
+		}
+	});
+
+	it("preserves exact raw numbers in goals and attributes on every PUT", async () => {
+		await publishSplit(JSON.rawJSON("9007199254740993"));
+		for (const { body, raw } of requests) {
+			expect(raw.split('"order":9007199254740993').length - 1).toBe(body.goals.length + 1);
+		}
 	});
 
 	it.each([

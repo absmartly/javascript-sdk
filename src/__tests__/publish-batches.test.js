@@ -259,14 +259,7 @@ it("resumes across rejected exposures and goals without losing the retry positio
 	};
 	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
 	await expect(
-		publishBatches(
-			request,
-			async () => {
-				throw new Error("401");
-			},
-			accepted,
-			deferred
-		)
+		publishBatches(request, jest.fn().mockRejectedValue(new Error("401")), accepted, deferred)
 	).rejects.toThrow("401");
 	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
 	await expect(publishBatches(request, send, accepted, deferred)).rejects.toMatchObject({ status: 413 });
@@ -590,11 +583,7 @@ it("captures a lone rejected goal and its attributes when the retry starts", asy
 	context.attribute("current", cart);
 	context.track("cart", { cart, price: { toJSON: price } });
 	transport.mockResolvedValueOnce(response(413));
-	try {
-		await context.publish();
-	} catch (error) {
-		expect(error.status).toBe(413);
-	}
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
 	expect(context.pending()).toBe(1);
 	cart.quantity = 2;
 	const sent = context.publish();
@@ -607,4 +596,99 @@ it("captures a lone rejected goal and its attributes when the retry starts", asy
 	]);
 	expect(bodies()[1].attributes).toContainEqual(expect.objectContaining({ name: "current", value: { quantity: 2 } }));
 	expect(context.pending()).toBe(0);
+});
+
+it.each(["publish", "put", "request", "publisher"])(
+	"hands the whole unencoded snapshot to custom %s",
+	async (method) => {
+		const client = new Client({
+			endpoint: "https://example.invalid",
+			application: "test",
+			environment: "test",
+			apiKey: "test",
+		});
+		const handoff = jest.fn().mockResolvedValue(undefined);
+		if (method !== "publisher") client[method] = handoff;
+		const publisher = method === "publisher" ? { publish: handoff } : undefined;
+		const context = await makeContext(undefined, undefined, publisher, client);
+		const order = global.BigInt("9007199254740993");
+		const date = new Date(123);
+		const toJSON = jest.fn(() => "should not run");
+		context.attribute("account", { order });
+		context.track("first", { date, custom: { toJSON }, order });
+		context.track("second", { order });
+		await context.finalize();
+		expect(handoff).toHaveBeenCalledTimes(1);
+		const [params] = handoff.mock.calls[0];
+		const body = params.body || params;
+		expect(body.goals.map((g) => g.name)).toEqual(["first", "second"]);
+		expect(body.goals[0].properties.date).toBe(date);
+		expect(body.goals[1].properties.order).toBe(order);
+		expect(body.attributes[0].value.order).toBe(order);
+		expect(toJSON).not.toHaveBeenCalled();
+		expect(context.pending()).toBe(0);
+	}
+);
+
+it("propagates cancellation while reading the 413 response", async () => {
+	const controller = new SDKAbortController();
+	const context = await makeContext();
+	context.track("waiting");
+	transport.mockResolvedValueOnce({
+		...response(413),
+		text: async () => {
+			controller.abort();
+			throw new Error("cancelled");
+		},
+	});
+	await expect(context.publish({ signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+	expect(transport).toHaveBeenCalledTimes(1);
+	expect(context.pending()).toBe(1);
+	await context.finalize();
+	expect(context.pending()).toBe(0);
+});
+
+it("gives a waiting goal a turn while fresh exposures replenish a singleton-only collector", async () => {
+	const context = await makeContext();
+	const delivered = [];
+	let next = 0;
+	transport.mockImplementation(async (_, options) => {
+		const { exposures = [], goals = [] } = JSON.parse(options.body);
+		if (exposures.length + goals.length > 1) return response(413);
+		delivered.push((exposures[0] || goals[0]).name);
+		return response(200);
+	});
+	for (let i = 0; i < 63; i++) context.treatment(`exp-${next++}`);
+	context.track("waiting");
+	for (let i = 0; i < 5; i++) {
+		const before = delivered.length;
+		transport.mockClear();
+		await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+		expect(transport.mock.calls.length).toBeLessThanOrEqual(33);
+		for (let j = before; j < delivered.length; j++) context.treatment(`exp-${next++}`);
+		expect(context.pending()).toBe(64);
+	}
+	expect(delivered.filter((goalName) => goalName === "waiting")).toEqual(["waiting"]);
+	expect(new Set(delivered).size).toBe(delivered.length);
+});
+
+it("clears deferred positions after a custom client accepts a rejected queue", async () => {
+	const client = new Client({
+		endpoint: "https://example.invalid",
+		application: "test",
+		environment: "test",
+		apiKey: "test",
+		retries: 0,
+	});
+	const context = await makeContext(undefined, undefined, undefined, client);
+	context.track("rejected");
+	transport.mockResolvedValueOnce(response(413));
+	await expect(context.publish()).rejects.toMatchObject({ status: 413 });
+	client.put = jest.fn().mockResolvedValue(undefined);
+	await context.publish();
+	delete client.put;
+	context.track("one");
+	context.track("two");
+	await context.finalize();
+	expect(names()).toEqual([["rejected"], ["one", "two"]]);
 });

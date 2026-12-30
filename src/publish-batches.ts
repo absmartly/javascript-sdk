@@ -2,77 +2,59 @@ import type { PublishParams } from "./publisher";
 
 const MIB = 1024 * 1024;
 const TARGET_BYTES = 9 * MIB;
-const MAX_BYTES = 10 * MIB;
+export const MAX_BYTES = 10 * MIB;
 const MAX_MESSAGES = 9000;
 const MAX_CONSECUTIVE_REJECTIONS = 2;
-const MAX_ATTEMPTS_AFTER_413 = 32;
+const MAX_SPLIT_ATTEMPTS = 33;
 
 export function publishBytes(json: string): number {
 	let bytes = json.length;
 	for (let i = 0; i < json.length; ++i) {
 		const code = json.charCodeAt(i);
 		if (code < 128) continue;
-		if (code < 2048) {
-			bytes++;
-		} else if (code >= 0xd800 && code <= 0xdbff && (json.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-			bytes += 2;
-			i++;
-		} else {
-			bytes += 2;
-		}
+		bytes += code < 2048 ? 1 : 2;
+		if (code >= 0xd800 && code <= 0xdbff && (json.charCodeAt(i + 1) & 0xfc00) === 0xdc00) i++;
 	}
 	return bytes;
 }
 
-export function exceedsPublishLimit(bytes: number) {
-	return bytes > MAX_BYTES;
+export class EncodedPublish {
+	[key: string]: unknown;
+	constructor(readonly json: string) {}
 }
 
 export function tooLarge(message: string, local = false) {
 	return Object.assign(new Error(message), { status: 413, local });
 }
 
+export function createPublishState() {
+	return { exposures: 0, goals: 0, skip: 0, priority: false, turn: 0, goalsFirst: false };
+}
+
 export function publishBatches(
 	request: PublishParams,
-	send: (batch: PublishParams) => Promise<unknown>,
+	send: (batch: PublishParams, body?: EncodedPublish) => Promise<unknown>,
 	accepted: (batch: PublishParams, start: number, end: number) => void,
-	deferred = { exposures: 0, goals: 0, skip: 0, priority: false, turn: 0, goalsFirst: false },
-	snapshot = true
+	deferred = createPublishState()
 ): Promise<void> {
 	const exposures = request.exposures || [];
 	const goals = request.goals || [];
 	const total = exposures.length + goals.length;
 	const limit = Math.max(1, Math.floor(MAX_MESSAGES / Math.max(1, request.units.length)));
-	let envelopeBytes = 0;
-	let attributes = request.attributes;
-	const wireGoals = snapshot ? goals.slice() : goals;
-	const goalBytes: number[] = [];
-	if (total > 1) {
-		if (snapshot) {
-			for (let i = 0; i < goals.length; i++) {
-				if (goals[i].properties) {
-					const json = JSON.stringify(goals[i]);
-					wireGoals[i] = JSON.parse(json);
-					goalBytes[i] = publishBytes(json);
-				}
-			}
-		}
-		const envelope = { ...request, goals: undefined, exposures: undefined };
-		const json = JSON.stringify(envelope);
-		envelopeBytes = publishBytes(json);
-		if (snapshot && attributes) attributes = JSON.parse(json).attributes;
-		if (envelopeBytes >= MAX_BYTES) throw tooLarge("Publish metadata exceeds the collector size limit", true);
-	}
+	const wireGoals = total > 1 ? goals.map((goal) => JSON.stringify(goal)) : [];
+	const envelope = total > 1 ? JSON.stringify({ ...request, goals: undefined, exposures: undefined }) : "";
+	const envelopeBytes = publishBytes(envelope);
+	if (envelopeBytes >= MAX_BYTES) throw tooLarge("Publish metadata exceeds the collector size limit", true);
 	let batchLimit = limit;
 	let failure: Error | undefined;
 	let rejected = 0;
 	let remoteFailure: Error | undefined;
-	let remainingAttempts = MAX_ATTEMPTS_AFTER_413;
-	let retrying = false;
+	let attempts = 0;
 	const previousExposures = deferred.exposures;
 	const previousGoals = deferred.goals;
 	const count = previousExposures + previousGoals;
 	const reserve = count > 0 && (deferred.priority || total === 1);
+	let retrying = reserve;
 	deferred.priority = false;
 	let startRetry = count ? (deferred.skip || 0) % count : 0;
 	if (reserve) {
@@ -91,7 +73,8 @@ export function publishBatches(
 			const cut = start + batchLimit;
 			return publishRange(start, cut).then(() => publishRange(cut, end));
 		}
-		if (remoteFailure && remainingAttempts-- === 0) throw remoteFailure;
+		if (remoteFailure && attempts >= MAX_SPLIT_ATTEMPTS) throw remoteFailure;
+		attempts++;
 		let batch = request;
 		if (start !== 0 || end !== total) {
 			batch = { ...request };
@@ -101,13 +84,17 @@ export function publishBatches(
 				batch.goals = goals.slice(Math.max(0, start - exposures.length), end - exposures.length);
 			else delete batch.goals;
 		}
-		let wire = batch;
-		if (snapshot && total > 1 && (batch.goals || attributes)) {
-			wire = { ...batch };
-			if (attributes) wire.attributes = attributes;
-			if (batch.goals) wire.goals = wireGoals.slice(Math.max(0, start - exposures.length), end - exposures.length);
+		let body: EncodedPublish | undefined;
+		if (envelope) {
+			let json = envelope.slice(0, -1);
+			if (batch.exposures) json += `,"exposures":${JSON.stringify(batch.exposures)}`;
+			if (batch.goals) {
+				const items = wireGoals.slice(Math.max(0, start - exposures.length), end - exposures.length);
+				json += `,"goals":[${items.join(",")}]`;
+			}
+			body = new EncodedPublish(`${json}}`);
 		}
-		return Promise.resolve(send(wire)).then(
+		return Promise.resolve(send(batch, body)).then(
 			() => {
 				if (rejected) batchLimit = limit;
 				rejected = 0;
@@ -148,8 +135,7 @@ export function publishBatches(
 			if (total > 1) {
 				const exposure = end < exposures.length;
 				const index = end - exposures.length;
-				const item = exposure ? exposures[end] : wireGoals[index];
-				const itemBytes = (!exposure && goalBytes[index]) || publishBytes(JSON.stringify(item));
+				const itemBytes = publishBytes(exposure ? JSON.stringify(exposures[end]) : wireGoals[index]);
 				const prefix = end === start || end === exposures.length ? (exposure ? ',"exposures":[]' : ',"goals":[]') : ",";
 				bytes += prefix.length + itemBytes;
 				if (end > start && bytes > TARGET_BYTES) break;
@@ -157,11 +143,7 @@ export function publishBatches(
 			end++;
 		}
 		return publishRange(start, end).then(() => {
-			if (snapshot) {
-				for (let i = Math.max(start - exposures.length, 0); i < end - exposures.length; i++) {
-					wireGoals[i] = goals[i];
-				}
-			}
+			for (let i = Math.max(start - exposures.length, 0); i < end - exposures.length; i++) wireGoals[i] = "";
 			if (end < limitIndex) return next(end, limitIndex);
 			return undefined;
 		});
@@ -184,7 +166,6 @@ export function publishBatches(
 			: next(previousExposures, total);
 	}
 
-	retrying = reserve;
 	const first = reserve ? retry(startRetry, startRetry + 1).then(fresh) : fresh();
 	return first
 		.then(() => {

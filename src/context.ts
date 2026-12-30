@@ -3,7 +3,7 @@ import { VariantAssigner } from "./assigner";
 import { AudienceMatcher } from "./matcher";
 import { insertUniqueSorted } from "./algorithm";
 import SDK, { EventLogger, EventName } from "./sdk";
-import { publishBatches } from "./publish-batches";
+import { createPublishState, publishBatches } from "./publish-batches";
 import { ContextPublisher, PublishParams } from "./publisher";
 import { ContextDataProvider } from "./provider";
 import Client, { ClientRequestOptions } from "./client";
@@ -264,7 +264,7 @@ export default class Context {
 	private _promise?: Promise<ContextData | void>;
 	private _publishTimeout?: ReturnType<typeof setTimeout>;
 	private _refreshInterval?: ReturnType<typeof setInterval>;
-	private readonly _deferredPublish = { exposures: 0, goals: 0, skip: 0, priority: false, turn: 0, goalsFirst: false };
+	private _deferredPublish = createPublishState();
 	private _flushPromise?: Promise<Error | undefined>;
 
 	constructor(sdk: SDK, options: ContextOptions, params: ContextParams, promise: ContextData | Promise<ContextData>) {
@@ -1830,6 +1830,7 @@ export default class Context {
 		// internally, and `callback()` still runs unconditionally afterward so
 		// `publish()`/`finalize()`'s own promise settles either way.
 		const onSuccess = (): undefined => {
+			this._deferredPublish = createPublishState();
 			if (!delivered.length) this._logEvent("publish", request);
 
 			if (typeof callback === "function") {
@@ -1859,21 +1860,22 @@ export default class Context {
 			// publisher, or a forgotten `return`). Without normalizing, the `.then`
 			// access below would throw synchronously outside this `try`, bricking
 			// the flush before the queue could be restored or the callback invoked.
+			const client = this._sdk.getClient();
 			const send = (batch: PublishParams) => this._publisher.publish(batch, this._sdk, this, requestOptions);
 			publishResult =
-				this._publisher.publish === ContextPublisher.prototype.publish
+				this._publisher.publish === ContextPublisher.prototype.publish &&
+				client.publish === Client.prototype.publish &&
+				client.put === Client.prototype.put &&
+				client.request === Client.prototype.request
 					? publishBatches(
 							request,
-							send,
+							(batch, body) => (body ? client.put({ ...requestOptions, path: "/context", body }) : send(batch)),
 							(batch, start, end) => {
 								if (batch === request) return;
 								for (let i = start; i < end; i++) delivered[i] = true;
 								this._logEvent("publish", batch);
 							},
-							this._deferredPublish,
-							this._sdk.getClient().publish === Client.prototype.publish &&
-								this._sdk.getClient().put === Client.prototype.put &&
-								this._sdk.getClient().request === Client.prototype.request
+							this._deferredPublish
 					  )
 					: Promise.resolve(send(request));
 		} catch (e) {
